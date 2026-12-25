@@ -173,6 +173,10 @@ python3 -m ontkit zte -H 192.168.1.1 -p 8080 --mode factory --enable-telnet
 # 华为系（HS8145X6 / B866-L1 / WO-37 等）
 # 普通账号走 /，超管走 /cu.html；--audit 只读枚举登录后的菜单，不改设置
 python3 -m ontkit huawei -H 192.168.1.1 -u user -P '贴纸密码' --audit
+
+# 烽火 Pro 平台（HG5585F-C 等，/fh_api + 未认证 /fh_tool/api）
+# 用 MAC 派生 AES 密钥读超管口令（默认只读；--enable-telnet 才会动 Telnet）
+python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 ```
 
 按型号直接跑：
@@ -181,6 +185,7 @@ python3 -m ontkit huawei -H 192.168.1.1 -u user -P '贴纸密码' --audit
 python3 models/g7615.py    -H 192.168.1.1 --mode factory
 python3 models/ung853h.py  -H 192.168.1.1 -u user -P '贴纸密码' --extract
 python3 models/hg6201t.py  -H 192.168.1.1 -u useradmin -P '普通用户密码'
+python3 models/hg5585f_c.py -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 ```
 
 各型号的验证状态见 [ontkit/README.md](ontkit/README.md)：webFac 协议按公开实现移植并已自测，
@@ -323,6 +328,12 @@ F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272
 
 ## 修复记录
 
+### 本地二开：烽火 HG5585F-C（上海联通，Pro 平台，已真机验证）
+
+| 机型 / 问题 | 实现 |
+|---|---|
+| 烽火 HG5585F-C（上海联通，V03.00.M0000，硬件 WKE2.094.906） | 新增 `ontkit/fiberhome_pro.py` + `ontkit fiberhome-pro` + `models/hg5585f_c.py`：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` 免认证探测（probe / detect_family）；`POST /fh_tool/api` 用 MAC 派生 key/iv（`sha256(MAC)` 摘要按 `2i+2` / `3i+3` 抽 16 个 ASCII 字符）做 AES-128-CBC，`GetDevInfo` / `GetAdminAccount` / `GetTelnetInfo` 只读，`--enable-telnet` 才调 `TelnetEnable`（默认读完恢复 `telnet=0`）。实测（上海联通 HG5585F-C）：80 端口可用、8080 未监听，`GetAdminAccount` 返回 `adminname` / `adminpwd`；`/cgi-bin/ajax` 与 `web_get_brmad` 均 403，MAC 需由 `-m` 提供。新增 `tests/test_fiberhome_pro.py` |
+
 ### v1.5（2026-12 天邑 TEWA / 移动 HGS）
 
 | 机型 / 问题 | 实现 |
@@ -422,7 +433,7 @@ F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272
 
 ## 机型兼容性
 
-> **UNG220Z 与 HG6201T 经过真机验证。** 其余型号来自社区公开案例或 issue 日志，
+> **UNG220Z、HG6201T、HG5585F-C 经过真机验证。** 其余型号来自社区公开案例或 issue 日志，
 > 标注 📄 表示「有别人的成功记录，但我没有复现」。
 
 | 型号 | 状态 | 关键方法 | 来源 |
@@ -430,6 +441,7 @@ F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272
 | UNG220Z | ✅ 真机验证 | `telnet.gch` → 越权读账号 → `sidbg` 解密 | 本项目实测 |
 | HN8141N | ⚠️ 部分（仅登录） | 华为 e8-c，原生界面在 **8080**（80 是电信 LuCI 门户）；普通账号可登录，未找到开 Telnet 入口 | [issue #64](https://github.com/Hut-hzf/ung220z-tool/issues/64) |
 | HG6142A-C | ⚠️ 部分（只读） | 烽火联通 `/cgi-bin/ajax` 后端：`sha256` 登录后可读超管账号名与 WAN 表；未找到超管口令接口 | [issue #46](https://github.com/Hut-hzf/ung220z-tool/issues/46) |
+| 烽火 HG5585F-C | ✅ 真机验证 | 烽火 Pro 平台：`/fh_tool/api` 未认证 RPC，MAC 派生 AES-128-CBC → `GetAdminAccount` 读超管口令；probe 用 `/fh_api` 的 `get_refresh_sessionid` | 本项目实测 / `models/hg5585f_c.py` |
 | UNG300Z | 📄 社区实测 | 九联/四川移动：与 UNG220Z 同流程，`telnet.gch` → Web 读 `DevAuthInfo` | [issue #62](https://github.com/Hut-hzf/ung220z-tool/issues/62) |
 | TEWA-7100A | ⚠️ 需浏览器 token | 天邑/移动 HGS：`/getObjs` 读 Telnet 凭据 → 开 Telnet → `grep lastgood.xml` 取 `aucTeleAccount*`；**登录接口未公开** | [issue #51](https://github.com/Hut-hzf/ung220z-tool/issues/51) |
 | H5-9 | 📄 社区实测 | 吉比特/中兴，广东移动 V32.AA1.04：主流程直接跑通；8080 无 webFac，别用工厂模式 | [issue #48](https://github.com/Hut-hzf/ung220z-tool/issues/48) |
@@ -491,6 +503,21 @@ python3 models/hg6145d1.py -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 | `ontkit probe` 把设备判成 `zte` | 8080 上的 Jetty 对任意路径都回 `200 no_cmd_match`，旧版据此误判成 webFac。已修：应答为 `no_cmd_match` 时不计入 `zte-factory` |
 | 脚本登录 `/cgi-bin/ajax` 报 502 | 该 CGI 只吃 HTTP/1.0；HTTP/1.1 keep-alive 会 502。浏览器登录不受影响，脚本用 `curl --http1.0` 或 `Connection: close` |
 | `show admin_pwd` 与 Web 登录口令是否一致 | 一致：`telecomadmin` + `show admin_pwd` 的值，可回灌 `/cgi-bin/ajax` 的 `ajaxmethod=do_login`（密码 base64）验证，返回 `login_result:0` |
+
+### 烽火 Pro 平台（HG5585F-C，真机验证）
+
+上海联通 V03.00.M0000、硬件 WKE2.094.906 实测；与上面 `telnetenable.cgi` 是不同后端：
+
+```bash
+python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
+```
+
+- probe：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` → `{"sessionid": "..."}`（免认证）
+- 用 MAC（12 位大写）派生 AES key/iv：`d = sha256(MAC).hexdigest()`，`key = d[2i+2]`，`iv = d[3i+3]`
+- `POST /fh_tool/api`，body = `Base64(AES-128-CBC-PKCS7({"index":"1","func":"..."}))`，`Content-Type: text/plain`
+- `GetDevInfo` → 型号/版本/SN；`GetAdminAccount` → `adminname` / `adminpwd`（超管口令）
+- `GetTelnetInfo` → `info4` 为 su 口令（本机 info1/info2/info3 为空）；`TelnetEnable`（`telnet=1/0`）可开关 23
+- 本机 80 可用、8080 未监听；`/cgi-bin/ajax`、`web_get_brmad` 均 403（不是 `/cgi-bin/ajax` 后端，MAC 也不能自动读）
 
 ### GM232 这类「Telnet 选项时有时无」的机型
 

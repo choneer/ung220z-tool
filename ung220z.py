@@ -654,6 +654,14 @@ def detect_family(ip, timeout=8):
                 return "fiberhome_cu", "烽火联通 CU 平台（/cgi-bin/ajax）%s" % (_model or "")
         except Exception:
             pass
+    # 烽火 Pro 平台（/fh_api + /fh_tool/api）：get_refresh_sessionid 免认证返回 sessionid
+    try:
+        from ontkit import fiberhome_pro as _fhpro
+        for _p in ports:
+            if _fhpro.probe_session(ip, _p, timeout):
+                return "fiberhome_pro", "烽火 Pro 平台（/fh_api + /fh_tool/api）"
+    except Exception:
+        pass
     if "ssmp" in joined or "cu.html" in joined:
         return "huawei", "华为 ssmp / CtcApp"
     if "cgi-bin/luci" in joined and 8080 in ports:
@@ -727,6 +735,34 @@ def run_fiberhome_cu(ip, a):
         log("WARN", "CU 登录未成功：%s" % res.get("reason"))
         return 4
     log("HINT", "该后端暂未找到读取超管口令的接口；以上仅超管账号名与 WAN 账号（issue #46）")
+    return 0
+
+
+def run_fiberhome_pro(ip, a):
+    """烽火 Pro 平台（/fh_api + /fh_tool/api）：MAC 派生密钥读超管口令（默认只读）。"""
+    try:
+        from ontkit import fiberhome_pro
+    except ImportError:
+        log("WARN", "缺少 ontkit 目录，无法处理烽火 Pro 设备")
+        return 8
+    try:
+        mac = input("② 光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        log("WARN", "未读取到 MAC，退出")
+        return 1
+    if not mac:
+        log("WARN", "未提供 MAC，退出")
+        return 1
+    log("INFO", "使用烽火 Pro 引擎（/fh_tool/api，只读）")
+    try:
+        res = fiberhome_pro.extract(ip, mac, 80, a.timeout)
+    except Exception as e:
+        log("WARN", "烽火 Pro 流程异常：%s" % e)
+        return 1
+    if not res.get("ok"):
+        log("WARN", "烽火 Pro 未取到超管口令：%s" % (res.get("reason") or "unknown"))
+        return 4
+    log("DATA", "超管账号 %s / %s" % (res.get("adminname"), res.get("adminpwd")))
     return 0
 
 
@@ -915,6 +951,8 @@ def main():
             return run_fiberhome(ip, a)
         if fam == "fiberhome_cu":
             return run_fiberhome_cu(ip, a)
+        if fam == "fiberhome_pro":
+            return run_fiberhome_pro(ip, a)
         if fam == "tewa":
             return run_tewa(ip, a)
         if fam == "huawei":
