@@ -61,6 +61,10 @@ python3 ung220z.py
 |---|---|---|
 | `zte` | `telnet.gch` → Telnet → `sidbg` 解密 | 用户名 + 密码 |
 | `fiberhome` | `telnetenable.cgi?key=<MAC>` → `admin/Fh@<MAC后6位>` | MAC |
+| `fiberhome_cu` | 烽火联通 CU 平台 `/cgi-bin/ajax`（只读，issue #46） | 用户名 + 密码 |
+| `fiberhome_pro` | 烽火 Pro 平台 `/fh_tool/api`（MAC 派生 AES，读超管口令） | MAC |
+| `tewa` | 天邑 TEWA / 移动 HGS（`/getObjs`，需浏览器 token） | `--token` |
+| `scty` | 天邑 SCTY 电信博通（`entelnet` → su → psi → 超管口令） | 无（自动） |
 | `huawei` | 探测 `/` 与 `/cu.html` → 按账号类型登录；`--audit` 只读枚举菜单 | 用户名 + 密码（默认不猜口令） |
 | `hsan` | HSAN webcmcc 引擎（DH 会话密钥） | 无 |
 | `unknown` | **不处理** | — |
@@ -194,6 +198,10 @@ Telnet 登录共用计数）→ 读 `/data/psi` → 反向 `nc`（或 `curl` 上
 `--su-wait 60`、`--keep-telnet`（默认收尾 `/distelnet.cgi` 关闭）、`--no-verify`、
 `--json`（stdout 仅 JSON）。退出码：`0` 成功 / `2` 8080 不可达 / `3` Telnet 阶段失败 /
 `4` su 或口令验证失败 / `5` psi 导出或解码失败。结果含明文凭据，注意 `0600` 保存。
+
+收尾关闭 Telnet 时会重探 TCP 端口确认真的关掉，不会只看 `/distelnet.cgi` 的 HTTP 码；
+若端口仍开放会打印明确警告。su 候选只收录了公开参考实现 5 张表的前 3 张（CT1–CT3，
+20,000 个随机 MAC 对拍一致）；命中第 4/5 张表的机型会在 su 阶段失败。
 
 按型号直接跑：
 
@@ -542,12 +550,14 @@ python3 models/hg6145d1.py -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 ```
 
-- probe：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` → `{"sessionid": "..."}`（免认证）
+- probe：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` → `{"sessionid": "..."}`（免认证；连续快查可能返回 204/429，工具会退避重试并区分“限流”与“不是 Pro”）。
+- `GET/POST /fh_api` 命中端口会随 `probe` / `detect_family` 一起传递（8080 上命中时后续命令自动带 `-p 8080`）。
 - 用 MAC（12 位大写）派生 AES key/iv：`d = sha256(MAC).hexdigest()`，`key = d[2i+2]`，`iv = d[3i+3]`
 - `POST /fh_tool/api`，body = `Base64(AES-128-CBC-PKCS7({"index":"1","func":"..."}))`，`Content-Type: text/plain`
 - `GetDevInfo` → 型号/版本/SN；`GetAdminAccount` → `adminname` / `adminpwd`（超管口令）
 - `GetTelnetInfo` → `info4` 为 su 口令（本机 info1/info2/info3 为空）；`TelnetEnable`（`telnet=1/0`）可开关 23
 - 本机 80 可用、8080 未监听；`/cgi-bin/ajax`、`web_get_brmad` 均 403（不是 `/cgi-bin/ajax` 后端，MAC 也不能自动读）
+- `--enable-telnet` 只在 23 未开时调 `TelnetEnable(1)`（原本已开不动）；默认读完只把本次开启的关回 `0`，不会把原本已开的 Telnet 关掉；RPC `result` 非 0 会报错，失败原因（`http_403` / `decrypt_failed` / `rpc_result_nonzero` …）与 `no_admin_password` 分开输出
 
 ### GM232 这类「Telnet 选项时有时无」的机型
 

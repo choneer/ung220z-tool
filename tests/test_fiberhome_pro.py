@@ -16,6 +16,13 @@ MAC12 = "AABBCCDDEEFF"
 # {"index":"1","func":"GetAdminAccount"} 的输出
 CIPHERTEXT = "88xRx0f1WMTkJ+2VZCEh8wmdj9YraRqqzW4cMamqa93kLUaJnqfW9kGJKTaQIefr"
 
+DEV = {"index": "1", "result": 0, "model": "HG5585F-C",
+       "softwareversion": "V03.00.M0000"}
+ADMIN = {"index": "1", "result": 0, "adminname": "CUAdmin", "adminpwd": "pw123"}
+TEL = {"index": "1", "result": 0, "info4": "su-pw"}
+REPLIES = {"GetDevInfo": DEV, "GetAdminAccount": ADMIN, "GetTelnetInfo": TEL,
+           "TelnetEnable": {"index": "1", "result": 0}}
+
 
 class MacAndKeyTests(unittest.TestCase):
     def test_normalize(self):
@@ -46,27 +53,31 @@ class AesTests(unittest.TestCase):
 
 
 class FakeHttp:
-    def __init__(self, reply=""):
+    def __init__(self, reply="", status=200):
         self.reply = reply
+        self.status = status
         self.posted = []
 
     def post(self, path, body, raw=False, ctype=None):
         self.posted.append((path, body, ctype))
-        return self.reply, 200
+        return self.reply, self.status
 
 
 class RpcTests(unittest.TestCase):
+    def _fh(self, reply="", status=200):
+        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
+        fh.http = FakeHttp(reply, status)
+        return fh
+
     def test_rpc_posts_encrypted_and_decrypts(self):
         key, iv = fiberhome_pro.derive(MAC12)
         reply = fiberhome_pro.encrypt_payload(
             {"index": "1", "result": 0, "adminname": "CUAdmin",
              "adminpwd": "secret"}, key, iv)
-        fake = FakeHttp(reply)
-        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
-        fh.http = fake
+        fh = self._fh(reply)
         got = fh.rpc(MAC, "GetAdminAccount")
         self.assertEqual(got["adminpwd"], "secret")
-        path, body, ctype = fake.posted[0]
+        path, body, ctype = fh.http.posted[0]
         self.assertEqual(path, "/fh_tool/api")
         self.assertEqual(ctype, "text/plain")
         plain = json.loads(fiberhome_pro.decrypt_body(body, key, iv))
@@ -74,24 +85,67 @@ class RpcTests(unittest.TestCase):
 
     def test_rpc_appends_extra_params(self):
         key, iv = fiberhome_pro.derive(MAC12)
-        fake = FakeHttp(fiberhome_pro.encrypt_payload({"result": 0}, key, iv))
-        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
-        fh.http = fake
+        fh = self._fh(fiberhome_pro.encrypt_payload({"result": 0}, key, iv))
         fh.rpc(MAC, "TelnetEnable", telnet="1")
-        plain = json.loads(fiberhome_pro.decrypt_body(fake.posted[0][1], key, iv))
+        plain = json.loads(fiberhome_pro.decrypt_body(fh.http.posted[0][1], key, iv))
         self.assertEqual(plain, {"index": "1", "func": "TelnetEnable", "telnet": "1"})
 
-    def test_rpc_bad_mac_returns_empty(self):
+    def test_bad_mac_reason(self):
         fh = fiberhome_pro.FiberHomePro("192.0.2.1")
-        fh.http = FakeHttp("")
-        self.assertEqual(fh.rpc("AA:BB", "GetDevInfo"), {})
+        with self.assertRaises(fiberhome_pro.RpcError) as cm:
+            fh.rpc("AA:BB", "GetDevInfo")
+        self.assertEqual(cm.exception.reason, "bad_mac")
+
+    def test_http_403_reason(self):
+        fh = self._fh("", 403)
+        with self.assertRaises(fiberhome_pro.RpcError) as cm:
+            fh.rpc(MAC, "GetDevInfo")
+        self.assertEqual(cm.exception.reason, "http_403")
+
+    def test_result_nonzero_reason(self):
+        key, iv = fiberhome_pro.derive(MAC12)
+        fh = self._fh(fiberhome_pro.encrypt_payload({"result": -1}, key, iv))
+        with self.assertRaises(fiberhome_pro.RpcError) as cm:
+            fh.rpc(MAC, "GetDevInfo")
+        self.assertEqual(cm.exception.reason, "rpc_result_nonzero")
+
+    def test_decrypt_failed_reason(self):
+        fh = self._fh("AAAA")
+        with self.assertRaises(fiberhome_pro.RpcError) as cm:
+            fh.rpc(MAC, "GetDevInfo")
+        self.assertEqual(cm.exception.reason, "decrypt_failed")
+
+    def test_network_error_reason(self):
+        class BoomHttp:
+            def post(self, *a, **k):
+                raise OSError("boom")
+        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
+        fh.http = BoomHttp()
+        with self.assertRaises(fiberhome_pro.RpcError) as cm:
+            fh.rpc(MAC, "GetDevInfo")
+        self.assertEqual(cm.exception.reason, "network_error")
+
+    def test_timeout_reason(self):
+        class TimeoutHttp:
+            def post(self, *a, **k):
+                raise TimeoutError("timed out")
+        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
+        fh.http = TimeoutHttp()
+        with self.assertRaises(fiberhome_pro.RpcError) as cm:
+            fh.rpc(MAC, "GetDevInfo")
+        self.assertEqual(cm.exception.reason, "timeout")
 
 
 class RpcFakeHttp:
-    """按请求里的 func 返回预置 JSON（AES 用测试 MAC 派生）。"""
+    """按请求里的 func 返回预置 JSON（AES 用测试 MAC 派生）。
 
-    def __init__(self, replies):
+    replies: func -> dict（或 ("status", code) 模拟 HTTP 错误）
+    state:   dict，TelnetEnable 会改 state["open"]（模拟 23 端口状态）
+    """
+
+    def __init__(self, replies, state=None):
         self.replies = replies
+        self.state = state
         self.calls = []
 
     def post(self, path, body, raw=False, ctype=None):
@@ -99,16 +153,12 @@ class RpcFakeHttp:
         req = json.loads(fiberhome_pro.decrypt_body(body, key, iv))
         self.calls.append(req)
         reply = self.replies.get(req.get("func"), {})
+        if (req.get("func") == "TelnetEnable" and self.state is not None
+                and isinstance(reply, dict) and str(reply.get("result")) == "0"):
+            self.state["open"] = req.get("telnet") == "1"
+        if isinstance(reply, tuple):
+            return "", reply[1]
         return fiberhome_pro.encrypt_payload(reply, key, iv), 200
-
-
-REPLIES = {
-    "GetDevInfo": {"model": "HG5585F-C", "softwareversion": "V03.00.M0000"},
-    "GetAdminAccount": {"index": "1", "result": 0,
-                        "adminname": "CUAdmin", "adminpwd": "pw123"},
-    "GetTelnetInfo": {"index": "1", "info1": "", "info4": "su-pw", "result": 0},
-    "TelnetEnable": {"index": "1", "result": 0},
-}
 
 
 class ExtractTests(unittest.TestCase):
@@ -137,57 +187,156 @@ class ExtractTests(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "no_admin_password")
 
-    def test_rpc_failure(self):
-        fh, _fake = self._make({})
+    def test_get_admin_http_403_reason(self):
+        replies = dict(REPLIES)
+        replies["GetAdminAccount"] = ("status", 403)
+        fh, _fake = self._make(replies)
         with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
             res = fiberhome_pro.extract("192.0.2.1", MAC12)
         self.assertFalse(res["ok"])
-        self.assertEqual(res["reason"], "rpc_failed")
+        self.assertEqual(res["reason"], "http_403")
 
-    def test_enable_telnet_enables_then_restores(self):
-        fh, fake = self._make()
+    def test_get_admin_result_nonzero_reason(self):
+        replies = dict(REPLIES)
+        replies["GetAdminAccount"] = {"result": -1}
+        fh, _fake = self._make(replies)
         with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
-            res = fiberhome_pro.extract("192.0.2.1", MAC12, enable_telnet=True)
+            res = fiberhome_pro.extract("192.0.2.1", MAC12)
+        self.assertEqual(res["reason"], "rpc_result_nonzero")
+
+    def test_dev_info_failure_reason(self):
+        fh, _fake = self._make({"GetDevInfo": ("status", 500)})
+        with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
+            res = fiberhome_pro.extract("192.0.2.1", MAC12)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "http_500")
+
+    def test_telnet_info_failure_is_not_fatal(self):
+        replies = dict(REPLIES)
+        replies["GetTelnetInfo"] = ("status", 403)
+        fh, _fake = self._make(replies)
+        with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
+            res = fiberhome_pro.extract("192.0.2.1", MAC12)
         self.assertTrue(res["ok"])
-        enables = [c for c in fake.calls if c["func"] == "TelnetEnable"]
-        self.assertEqual([c.get("telnet") for c in enables], ["1", "0"])
+        self.assertEqual(res["telnet_error"], "http_403")
 
-    def test_no_restore_keeps_telnet(self):
-        fh, fake = self._make()
-        with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
-            fiberhome_pro.extract("192.0.2.1", MAC12,
-                                  enable_telnet=True, restore=False)
-        enables = [c for c in fake.calls if c["func"] == "TelnetEnable"]
-        self.assertEqual([c.get("telnet") for c in enables], ["1"])
+
+class TelnetStateTests(unittest.TestCase):
+    def _extract(self, replies, initial_open, **kwargs):
+        state = {"open": initial_open}
+        fake = RpcFakeHttp(replies, state)
+        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
+        fh.http = fake
+        with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh), \
+             mock.patch.object(fiberhome_pro, "_port_open",
+                               side_effect=lambda h, p, t: state["open"]), \
+             mock.patch.object(fiberhome_pro.time, "sleep", lambda *a: None):
+            res = fiberhome_pro.extract("192.0.2.1", MAC12, enable_telnet=True, **kwargs)
+        return res, fake, state
+
+    @staticmethod
+    def _enable_calls(fake):
+        return [c.get("telnet") for c in fake.calls if c["func"] == "TelnetEnable"]
+
+    def test_closed_enables_then_restores(self):
+        res, fake, state = self._extract(REPLIES, False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(self._enable_calls(fake), ["1", "0"])
+        self.assertEqual(res["telnet_state_before"], "closed")
+        self.assertEqual(res["telnet_state_after"], "closed")
+        self.assertEqual(res["telnet_enable"]["result"], 0)
+        self.assertEqual(res["telnet_disable"]["result"], 0)
+        self.assertFalse(state["open"])
+
+    def test_open_is_left_open_without_telnet_rpc(self):
+        res, fake, state = self._extract(REPLIES, True)
+        self.assertEqual(self._enable_calls(fake), [])
+        self.assertEqual(res["telnet_state_before"], "open")
+        self.assertEqual(res["telnet_state_after"], "open")
+        self.assertIn("telnet_note", res)
+        self.assertTrue(state["open"])
+
+    def test_enable_failure_does_not_call_disable(self):
+        replies = dict(REPLIES)
+        replies["TelnetEnable"] = {"result": -1}
+        res, fake, state = self._extract(replies, False)
+        self.assertEqual(self._enable_calls(fake), ["1"])
+        self.assertEqual(res["telnet_enable_error"], "rpc_result_nonzero")
+        self.assertNotIn("telnet_disable", res)
+        self.assertFalse(state["open"])
+
+    def test_no_restore_keeps_open(self):
+        res, fake, state = self._extract(REPLIES, False, restore=False)
+        self.assertEqual(self._enable_calls(fake), ["1"])
+        self.assertEqual(res["telnet_state_after"], "open")
+        self.assertTrue(state["open"])
+
+    def test_enable_rpc_http_error(self):
+        replies = dict(REPLIES)
+        replies["TelnetEnable"] = ("status", 403)
+        res, fake, state = self._extract(replies, False)
+        self.assertEqual(res["telnet_enable_error"], "http_403")
+        self.assertEqual(self._enable_calls(fake), ["1"])
+        self.assertFalse(state["open"])
 
 
 class ProbeTests(unittest.TestCase):
-    def test_probe_session_requires_sessionid(self):
+    def test_probe_hit(self):
         with mock.patch.object(fiberhome_pro, "Http") as http:
             http.return_value.get.return_value = (
                 json.dumps({"sessionid": "abc"}), 200)
-            self.assertTrue(fiberhome_pro.probe_session("192.0.2.1", 80))
+            self.assertEqual(fiberhome_pro.probe_session_status("192.0.2.1", 80), "hit")
 
-    def test_probe_session_404(self):
+    def test_probe_miss(self):
         with mock.patch.object(fiberhome_pro, "Http") as http:
             http.return_value.get.return_value = ("<html>403</html>", 403)
-            self.assertFalse(fiberhome_pro.probe_session("192.0.2.1", 80))
+            self.assertEqual(fiberhome_pro.probe_session_status("192.0.2.1", 80), "miss")
+
+    def test_probe_rate_limited_retries_then_hit(self):
+        with mock.patch.object(fiberhome_pro, "Http") as http, \
+             mock.patch.object(fiberhome_pro.time, "sleep", lambda *a: None):
+            http.return_value.get.side_effect = [
+                ("", 204), (json.dumps({"sessionid": "abc"}), 200)]
+            self.assertEqual(fiberhome_pro.probe_session_status("192.0.2.1", 80), "hit")
+
+    def test_probe_rate_limited_gives_up(self):
+        with mock.patch.object(fiberhome_pro, "Http") as http, \
+             mock.patch.object(fiberhome_pro.time, "sleep", lambda *a: None):
+            http.return_value.get.side_effect = [("", 204)] * 5
+            self.assertEqual(fiberhome_pro.probe_session_status("192.0.2.1", 80),
+                             "rate_limited")
 
 
 class DetectFamilyTests(unittest.TestCase):
-    def test_detect_fiberhome_pro(self):
+    def _detect(self, port_open, session_status):
         import ung220z
         with mock.patch.object(ung220z, "probe_port",
-                               side_effect=lambda ip, p, t=8: p == 80), \
+                               side_effect=lambda ip, p, t=8: p == port_open), \
              mock.patch.object(ung220z, "http_get",
                                return_value="<html>中国联通智能网关</html>"), \
              mock.patch("ontkit.tewa.probe_status", return_value=False), \
              mock.patch("ontkit.fiberhome_cu.probe_ajax",
                         return_value=(False, "", "")), \
-             mock.patch("ontkit.fiberhome_pro.probe_session", return_value=True):
-            fam, detail = ung220z.detect_family("192.0.2.1")
+             mock.patch("ontkit.fiberhome_pro.probe_session_status",
+                        return_value=session_status), \
+             mock.patch("ontkit.scty.probe_http", return_value=False):
+            return ung220z.detect_family("192.0.2.1")
+
+    def test_detect_fiberhome_pro_on_80(self):
+        fam, _detail, port = self._detect(80, "hit")
         self.assertEqual(fam, "fiberhome_pro")
-        self.assertIn("Pro", detail)
+        self.assertEqual(port, 80)
+
+    def test_detect_fiberhome_pro_on_8080(self):
+        fam, _detail, port = self._detect(8080, "hit")
+        self.assertEqual(fam, "fiberhome_pro")
+        self.assertEqual(port, 8080)
+
+    def test_rate_limited_is_not_silently_miss(self):
+        fam, detail, port = self._detect(80, "rate_limited")
+        self.assertEqual(fam, "unknown")
+        self.assertIsNone(port)
+        self.assertIn("限流", detail)
 
 
 if __name__ == "__main__":

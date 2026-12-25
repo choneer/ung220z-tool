@@ -3,6 +3,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -208,6 +209,52 @@ class TestVerifySuper(unittest.TestCase):
         web = scty.SctyWeb("192.168.1.1", http=FakeSctyDevice("get"))
         self.assertIsNone(web.verify_super("wrong"))
         self.assertIsNone(web.verify_super(""))
+
+
+class TestTelnetApi(unittest.TestCase):
+    class FakeHttp:
+        def __init__(self, status=200, body=b""):
+            self.status, self.body = status, body
+
+        def get(self, path, raw=False):
+            return self.body, self.status
+
+    def test_disable_403_is_false(self):
+        web = scty.SctyWeb("192.0.2.1", http=self.FakeHttp(403, b"denied"))
+        self.assertFalse(web.disable_telnet())
+
+    def test_disable_success(self):
+        web = scty.SctyWeb("192.0.2.1", http=self.FakeHttp(200, b"SUCCESS"))
+        self.assertTrue(web.disable_telnet())
+
+    def test_disable_error_body_is_false(self):
+        web = scty.SctyWeb("192.0.2.1", http=self.FakeHttp(200, b"<html>login</html>"))
+        self.assertFalse(web.disable_telnet())
+
+
+class TestProbeHttp(unittest.TestCase):
+    def test_non_8080_port_supported(self):
+        with mock.patch.object(scty, "Http") as http:
+            http.return_value.get.return_value = ("<html>ty_httpd login.cgi</html>", 200)
+            self.assertTrue(scty.probe_http("192.0.2.1", 9000))
+
+    def test_luci_page_rejected(self):
+        with mock.patch.object(scty, "Http") as http:
+            http.return_value.get.return_value = ("<html>cgi-bin/luci login.cgi</html>", 200)
+            self.assertFalse(scty.probe_http("192.0.2.1", 80))
+
+
+class TestTelnetCloseConfirm(unittest.TestCase):
+    def test_wait_closed_retries_until_closed(self):
+        with mock.patch.object(scty, "_tcp_open",
+                               side_effect=[True, True, False]), \
+             mock.patch.object(scty.time, "sleep", lambda *a: None):
+            self.assertTrue(scty._wait_telnet_closed("192.0.2.1", 23, attempts=3))
+
+    def test_wait_closed_false_when_still_open(self):
+        with mock.patch.object(scty, "_tcp_open", return_value=True), \
+             mock.patch.object(scty.time, "sleep", lambda *a: None):
+            self.assertFalse(scty._wait_telnet_closed("192.0.2.1", 23, attempts=2))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@
 2026-12 真机实测（HG5585F-C）：
   * Web 前端：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid`
     免认证返回 `{"sessionid": "..."}`；Web 登录走 `/fh_api/sign/DO_WEB_LOGIN`（AES 加密）。
+    该接口有短时配额：连续快速请求可能返回 204/429，隔几秒恢复。
   * 隐藏 RPC：`POST /fh_tool/api`（无认证；本机在 80，电信版资料是 8080，两个都试）。
       请求/响应：Base64(AES-128-CBC-PKCS7(JSON))
       key/iv 由设备 MAC（12 位大写十六进制）派生：
@@ -23,12 +24,16 @@
   * 本机 8080 未监听；`/cgi-bin/ajax`（含 web_get_brmad）均为 403，
     所以 MAC 不能从 Web 自动读，需要从背签或本机 ARP 取。
 
-本模块默认只读；`enable_telnet=True` 才会调用 TelnetEnable，默认读完恢复 telnet=0。
+本模块默认只读。`enable_telnet=True` 时：只有 23 端口当前**未**开放才调用
+TelnetEnable(1)；`restore=True` 时只把“本次开启成功的”关回 0（原本已开的不动）。
+不会把原本已开的 Telnet 关掉。
 """
 import base64
 import hashlib
 import json
 import re
+import socket
+import time
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
@@ -37,6 +42,16 @@ from .core import Http, log
 API_PATH = "/fh_tool/api"
 SESSION_PATH = "/fh_api/tmp/FHNCAPIS"
 DEFAULT_PORT = 80
+DEFAULT_TELNET_PORT = 23
+
+
+class RpcError(Exception):
+    """fh_tool RPC 失败；reason 是机器可读短码，detail 带细节。"""
+
+    def __init__(self, reason, detail=""):
+        super(RpcError, self).__init__(detail or reason)
+        self.reason = reason
+        self.detail = detail or reason
 
 
 def normalize_mac(mac):
@@ -95,6 +110,33 @@ def parse_json(text):
         return {}
 
 
+def _net_reason(exc):
+    """把网络异常归一成 reason：超时单独标出来。"""
+    name = exc.__class__.__name__.lower()
+    if isinstance(exc, (TimeoutError, socket.timeout)) or "timeout" in name or "timed out" in str(exc).lower():
+        return "timeout"
+    return "network_error"
+
+
+def _port_open(host, port, timeout):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _wait_port_state(host, port, want_open, timeout=2.0, attempts=3, delay=0.3):
+    """等端口状态收敛到 want_open，返回最后一次观测（True=开放）。"""
+    state = _port_open(host, port, timeout)
+    for _ in range(attempts):
+        if state == want_open:
+            break
+        time.sleep(delay)
+        state = _port_open(host, port, timeout)
+    return state
+
+
 class FiberHomePro:
     def __init__(self, host, port=DEFAULT_PORT, timeout=8):
         self.host, self.port, self.timeout = host, port, timeout
@@ -102,30 +144,36 @@ class FiberHomePro:
         self.http = Http(base, timeout)
 
     def rpc(self, mac, func, **params):
-        """POST /fh_tool/api 一次，返回解密后的 dict；失败返回 {}。"""
+        """POST /fh_tool/api 一次，返回解密后的 dict。
+
+        失败抛 RpcError，reason 取值：
+          bad_mac / timeout / network_error / http_<码> / decrypt_failed /
+          bad_response / rpc_result_nonzero
+        """
         try:
             key, iv = derive(mac)
         except ValueError as e:
-            log("WARN", str(e))
-            return {}
+            raise RpcError("bad_mac", str(e))
         payload = {"index": "1", "func": func}
         payload.update(params)
         body = encrypt_payload(payload, key, iv)
         try:
             text, st = self.http.post(API_PATH, body, ctype="text/plain")
         except Exception as e:
-            log("WARN", "fh_tool %s 请求失败：%s" % (func, e))
-            return {}
+            raise RpcError(_net_reason(e), "%s: %s" % (e.__class__.__name__, e))
         if st != 200:
-            log("WARN", "fh_tool %s HTTP %s" % (func, st))
-            return {}
+            raise RpcError("http_%d" % st, "POST %s → HTTP %s" % (API_PATH, st))
         try:
             out = decrypt_body(text, key, iv)
         except Exception as e:
-            log("WARN", "fh_tool %s 解密失败（MAC 不对？）：%s" % (func, e))
-            return {}
+            raise RpcError("decrypt_failed", "%s: %s" % (e.__class__.__name__, e))
         data = parse_json(out)
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict) or not data:
+            raise RpcError("bad_response", "无法解析响应：%r" % (out[:120],))
+        if "result" in data and str(data.get("result")) != "0":
+            raise RpcError("rpc_result_nonzero",
+                           "%s → result=%r" % (func, data.get("result")))
+        return data
 
     def get_dev_info(self, mac):
         return self.rpc(mac, "GetDevInfo")
@@ -140,44 +188,133 @@ class FiberHomePro:
         return self.rpc(mac, "TelnetEnable", telnet="1" if on else "0")
 
 
-def probe_session(host, port=DEFAULT_PORT, timeout=5):
-    """轻量探测：`get_refresh_sessionid` 免认证返回 sessionid → 烽火 Pro 平台。"""
+def probe_session_status(host, port=DEFAULT_PORT, timeout=5, retries=2, delay=0.6):
+    """探测 `/fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid`。
+
+    返回 "hit" / "miss" / "rate_limited" / "error"。
+    204 / 429 视为被限流，退避重试；重试后仍限流返回 "rate_limited"
+    （不能据此判定“不是 Pro 平台”）。
+    """
     base = "http://%s" % host if port in (80, None) else "http://%s:%d" % (host, port)
+    attempts = max(1, int(retries) + 1)
+    for i in range(attempts):
+        try:
+            body, st = Http(base, timeout).get(
+                SESSION_PATH + "?ajaxmethod=get_refresh_sessionid")
+        except Exception:
+            return "error"
+        if st in (204, 429):
+            if i + 1 < attempts:
+                time.sleep(delay * (i + 1))
+                continue
+            return "rate_limited"
+        data = parse_json(body)
+        if st == 200 and str(data.get("sessionid") or ""):
+            return "hit"
+        return "miss"
+    return "rate_limited"
+
+
+def probe_session(host, port=DEFAULT_PORT, timeout=5):
+    """兼容封装：只问“是否命中”（被限流时会做一次退避重试）。"""
+    return probe_session_status(host, port, timeout) == "hit"
+
+
+def _apply_telnet_state(fh, out, host, mac, timeout, restore, telnet_port):
+    """--enable-telnet 的状态机：只在原来关闭时开；restore 只恢复本次开启。
+
+    结果写到 out：
+      telnet_state_before / telnet_state_after  "open"/"closed"
+      telnet_enable / telnet_disable             RPC 返回 dict（失败为 None）
+      telnet_enable_error / telnet_disable_error 失败原因（成功为 None / 缺省）
+      telnet_enable_observed_open               开完后 23 的观测
+      telnet_note                                原本已开时的说明
+    """
+    probe_t = min(2.0, timeout)
+    before = _port_open(host, telnet_port, probe_t)
+    out["telnet_state_before"] = "open" if before else "closed"
+
+    if before:
+        out["telnet_note"] = "23 已开放，未调用 TelnetEnable"
+        out["telnet_state_after"] = "open"
+        return
+
     try:
-        body, st = Http(base, timeout).get(
-            SESSION_PATH + "?ajaxmethod=get_refresh_sessionid")
-    except Exception:
-        return False
-    data = parse_json(body)
-    return st == 200 and bool(str(data.get("sessionid") or ""))
+        out["telnet_enable"] = fh.set_telnet(mac, True)
+    except RpcError as e:
+        out["telnet_enable_error"] = e.reason
+        out["telnet_enable_detail"] = e.detail
+        out["telnet_state_after"] = (
+            "open" if _port_open(host, telnet_port, probe_t) else "closed")
+        return
+
+    opened = _wait_port_state(host, telnet_port, True, probe_t)
+    out["telnet_enable_observed_open"] = opened
+    out["telnet_state_after"] = "open" if opened else "closed"
+
+    try:
+        out["telnet"] = fh.get_telnet_info(mac)
+    except RpcError as e:
+        out["telnet_error"] = e.reason
+
+    if not restore:
+        return
+
+    try:
+        out["telnet_disable"] = fh.set_telnet(mac, False)
+    except RpcError as e:
+        out["telnet_disable_error"] = e.reason
+        out["telnet_disable_detail"] = e.detail
+        out["telnet_state_after"] = (
+            "open" if _port_open(host, telnet_port, probe_t) else "closed")
+        return
+
+    still_open = _wait_port_state(host, telnet_port, False, probe_t)
+    out["telnet_state_after"] = "open" if still_open else "closed"
 
 
-def extract(host, mac, port=DEFAULT_PORT, timeout=8, enable_telnet=False, restore=True):
+def extract(host, mac, port=DEFAULT_PORT, timeout=8, enable_telnet=False,
+            restore=True, telnet_port=DEFAULT_TELNET_PORT):
     """读设备信息 / 超管账号 / Telnet 信息，返回 dict。
 
-    默认只读。`enable_telnet=True` 时才调用 TelnetEnable(1)，`restore=True` 时读完关回 0。
+    默认只读。失败时 reason 为机器可读短码（bad_mac / timeout / network_error /
+    http_403 / decrypt_failed / bad_response / rpc_result_nonzero / no_admin_password）。
+    detail 带人读细节。
+
+    enable_telnet=True 时：若 23 已开放则不动；否则 TelnetEnable(1)。
+    restore=True 时，仅在“本次把 23 从关闭开到开放”的情况下再 TelnetEnable(0) 恢复；
+    原本就开放的设备不会被关掉。
     """
     fh = FiberHomePro(host, port, timeout)
-    out = {"ok": False, "reason": "", "device": {}, "adminname": "",
+    out = {"ok": False, "reason": "", "detail": "", "device": {}, "adminname": "",
            "adminpwd": "", "telnet": {}}
-    dev = fh.get_dev_info(mac)
-    if not dev:
-        out["reason"] = "rpc_failed"
+    try:
+        dev = fh.get_dev_info(mac)
+    except RpcError as e:
+        out["reason"], out["detail"] = e.reason, e.detail
+        log("WARN", "GetDevInfo 失败：%s（%s）" % (e.reason, e.detail))
         return out
     out["device"] = dev
 
-    admin = fh.get_admin_account(mac)
+    try:
+        admin = fh.get_admin_account(mac)
+    except RpcError as e:
+        out["reason"], out["detail"] = e.reason, e.detail
+        log("WARN", "GetAdminAccount 失败：%s（%s）" % (e.reason, e.detail))
+        return out
     out["adminname"] = str(admin.get("adminname") or "")
     out["adminpwd"] = str(admin.get("adminpwd") or "")
-    out["telnet"] = fh.get_telnet_info(mac)
+
+    try:
+        out["telnet"] = fh.get_telnet_info(mac)
+    except RpcError as e:
+        out["telnet_error"] = e.reason
 
     if enable_telnet:
-        out["telnet_enable"] = fh.set_telnet(mac, True)
-        out["telnet"] = fh.get_telnet_info(mac)
-        if restore:
-            out["telnet_disable"] = fh.set_telnet(mac, False)
+        _apply_telnet_state(fh, out, host, mac, timeout, restore, telnet_port)
 
     out["ok"] = bool(out["adminpwd"])
     if not out["ok"]:
         out["reason"] = "no_admin_password"
+        out["detail"] = "GetAdminAccount 返回的 adminpwd 为空"
     return out

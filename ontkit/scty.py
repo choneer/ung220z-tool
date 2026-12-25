@@ -11,6 +11,8 @@
   3. 从 /sys/class/net/br0/address（回退 eth0）读 MAC
   4. 由 MAC 推导 3 个 su 候选，按 CT1→CT2→CT3 顺序试；失败必须等待
      （3 次错锁 60 秒，且与 Telnet 登录失败共用计数）
+     注：公开参考实现（generate_a1.py）的候选表有 5 张，本实现只收录了前 3 张，
+     命中第 4/5 张表的机型会在 su 阶段失败（不会盲猜）。
   5. 定位配置库 /data/psi（root-only）
   6. 导出并校验：PC 监听 + 设备 `nc <pc> <port> < /data/psi`（反向 nc，首选）
      或设备 curl --data-binary 上传（768G 实测有 curl）；比对 wc -c 与 md5sum
@@ -267,10 +269,18 @@ class SctyWeb:
 
     def disable_telnet(self):
         try:
-            self.http.get("/distelnet.cgi", raw=True)
-            return True
-        except Exception:
+            body, st = self.http.get("/distelnet.cgi", raw=True)
+        except Exception as e:
+            log("WARN", "distelnet.cgi 请求失败：%s" % e)
             return False
+        if st != 200:
+            log("WARN", "distelnet.cgi 返回 HTTP %s" % st)
+            return False
+        up = (body or b"").upper()
+        if up and b"SUCCESS" not in up and b"OK" not in up:
+            log("WARN", "distelnet.cgi 响应异常：%r" % (body or b"")[:80])
+            return False
+        return True
 
     # -- 登录：768G 是 GET ?psd=；708E 是 POST username/password/save= --
     def login_get(self, user, password):
@@ -314,9 +324,7 @@ class SctyWeb:
 
 
 def probe_http(host, port=8080, timeout=5.0):
-    """只读探测：8080 首页（或登录页）是否天邑 SCTY ty_httpd 特征。"""
-    if port != 8080:
-        return False
+    """只读探测：该端口首页是否天邑 SCTY ty_httpd 特征。"""
     base = "http://%s:%d" % (host, port)
     h = Http(base, timeout)
     try:
@@ -326,16 +334,35 @@ def probe_http(host, port=8080, timeout=5.0):
     if st != 200:
         return False
     low = (body or "").lower()
+    if "cgi-bin/luci" in low or "luci-static" in low:
+        return False
     markers = ("login.cgi", "md_device_user", "ty_httpd", "scty")
     if any(k in low for k in markers):
         return True
-    # 电信天翼网关标题 + 8080 上没有 LuCI 字样（80 才是 LuCI）
+    # 电信天翼网关标题 + 该端口上没有 LuCI 字样（80 才是 LuCI）
     if "中国电信智能网关" in (body or "") and "luci" not in low:
         return True
     return False
 
 
 # ─────────────────────────── Telnet 辅助 ───────────────────────────
+def _tcp_open(host, port, timeout=2.0):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _wait_telnet_closed(host, port, timeout=2.0, attempts=5, delay=0.8):
+    """等 Telnet 端口真正关掉；返回 True 表示已确认关闭。"""
+    for _ in range(attempts):
+        if not _tcp_open(host, port, timeout):
+            return True
+        time.sleep(delay)
+    return False
+
+
 def _wait_any(tn, tokens, timeout):
     """等待任一 token 出现，按缓冲区最早出现位置返回 (token, idx, 剩余)。"""
     end = time.time() + timeout
@@ -774,7 +801,13 @@ def extract(host, http_port=8080, telnet_port=23, export_method="auto",
             except Exception:
                 pass
         if telnet_enabled and not keep_telnet:
-            if web.disable_telnet():
-                logf("INFO", "收尾：已调用 /distelnet.cgi 关闭 Telnet")
+            api_ok = web.disable_telnet()
+            closed = _wait_telnet_closed(host, telnet_port, timeout=min(2.0, timeout))
+            if closed and api_ok:
+                logf("INFO", "收尾：已调用 /distelnet.cgi 并确认 Telnet 端口关闭")
+            elif closed:
+                logf("WARN", "收尾：/distelnet.cgi 调用失败，但 Telnet 端口已确认关闭")
+            elif api_ok:
+                logf("WARN", "收尾：/distelnet.cgi 返回成功，但 Telnet 端口仍开放，请手动确认")
             else:
-                logf("WARN", "收尾：/distelnet.cgi 调用失败，请手动确认 Telnet 状态")
+                logf("WARN", "收尾：关闭 Telnet 失败且端口仍开放，请手动确认 Telnet 状态")

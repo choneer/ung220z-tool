@@ -100,7 +100,7 @@ class DetectFamilyTests(unittest.TestCase):
                           side_effect=lambda ip, p, t=8: p == 80), \
              patch.object(ung220z, "http_get",
                           return_value="getpage.gch sha256.min.js"):
-            fam, detail = ung220z.detect_family("192.0.2.1")
+            fam, detail, _port = ung220z.detect_family("192.0.2.1")
         self.assertEqual(fam, "zte")
         self.assertIn("SHA256", detail)
 
@@ -112,7 +112,7 @@ class DetectFamilyTests(unittest.TestCase):
              patch("ontkit.tewa.probe_status", return_value=False), \
              patch("ontkit.fiberhome_cu.probe_ajax",
                    return_value=(True, "HG6142A-C", "S1")):
-            fam, detail = ung220z.detect_family("192.0.2.1")
+            fam, detail, _port = ung220z.detect_family("192.0.2.1")
         self.assertEqual(fam, "fiberhome_cu")
         self.assertIn("HG6142A-C", detail)
 
@@ -123,6 +123,21 @@ class TewaFamilyTests(unittest.TestCase):
                           side_effect=lambda ip, p, t=8: p == 80), \
              patch.object(ung220z, "http_get", return_value="<html>hgs</html>"), \
              patch("ontkit.tewa.probe_status", return_value=True):
-            fam, detail = ung220z.detect_family("192.0.2.1")
+            fam, detail, _port = ung220z.detect_family("192.0.2.1")
         self.assertEqual(fam, "tewa")
         self.assertIn("HGS", detail)
+
+
+class SctyFamilyTests(unittest.TestCase):
+    def test_scty_family_reports_hit_port(self):
+        with patch.object(ung220z, "probe_port",
+                          side_effect=lambda ip, p, t=8: p == 8080), \
+             patch.object(ung220z, "http_get",
+                          return_value="<html>login.cgi</html>"), \
+             patch("ontkit.fiberhome_pro.probe_session_status",
+                   return_value="miss"), \
+             patch("ontkit.scty.probe_http", return_value=True):
+            fam, detail, port = ung220z.detect_family("192.0.2.1")
+        self.assertEqual(fam, "scty")
+        self.assertEqual(port, 8080)
+        self.assertIn("SCTY", detail)

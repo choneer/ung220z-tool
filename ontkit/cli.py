@@ -37,6 +37,8 @@ def cmd_probe(a):
         return 2
 
     verdict = []
+    fh_pro_port = None
+    scty_port = None
     for port in [p for p in found if p != 443]:
         try:
             scheme = "http"
@@ -55,11 +57,16 @@ def cmd_probe(a):
         if "ssmp" in low or "cu.html" in low or "getrandcount" in low:
             verdict.append("huawei(ssmp)")
             log("DATA", "  特征：华为 ssmp / 联通 CU 登录页")
-        # 天邑 SCTY 电信博通（TEWA-768G/708E）：8080 ty_httpd + login.cgi
-        if port == 8080 and (any(k in low for k in ("login.cgi", "md_device_user", "ty_httpd", "scty"))
-                             or ("中国电信智能网关" in body and "luci" not in low)):
-            verdict.append("scty")
-            log("DATA", "  特征：天邑 SCTY 电信博通（ty_httpd 8080 / login.cgi）")
+        # 天邑 SCTY 电信博通（TEWA-768G/708E）：ty_httpd 首页特征（任意被探测端口）
+        try:
+            from . import scty as _scty
+            if _scty.probe_http(a.host, port, timeout=5):
+                verdict.append("scty")
+                if scty_port is None:
+                    scty_port = port
+                log("DATA", "  特征：天邑 SCTY 电信博通（ty_httpd / login.cgi）")
+        except Exception:
+            pass
         if "unionman" in low:
             verdict.append("unionman")
         if "fiberhome" in low or "fhdata" in low:
@@ -114,9 +121,14 @@ def cmd_probe(a):
         if port in (80, 8080):
             try:
                 from . import fiberhome_pro
-                if fiberhome_pro.probe_session(a.host, port):
+                pst = fiberhome_pro.probe_session_status(a.host, port)
+                if pst == "hit":
                     verdict.append("fiberhome-pro")
+                    if fh_pro_port is None:
+                        fh_pro_port = port
                     log("DATA", "  特征：烽火 Pro 平台（/fh_api/tmp/FHNCAPIS，免认证 get_refresh_sessionid）")
+                elif pst == "rate_limited":
+                    log("WARN", "  烽火 Pro 探测被限流（HTTP 204/429），本次未确认；稍后重试")
             except Exception:
                 pass
 
@@ -174,9 +186,10 @@ def cmd_probe(a):
         return hit
 
     if "scty" in verdict:
-        log("HINT", "天邑 SCTY 电信博通（TEWA-768G / 708E 等，8080 ty_httpd）：")
+        port_opt = " --http-port %d" % scty_port if scty_port not in (None, 8080) else ""
+        log("HINT", "天邑 SCTY 电信博通（TEWA-768G / 708E 等，ty_httpd）：")
         log("HINT", "  确认直连 192.168.1.x、关掉代理 TUN，再执行：")
-        log("HINT", "  python3 -m ontkit scty -H %s" % a.host)
+        log("HINT", "  python3 -m ontkit scty -H %s%s" % (a.host, port_opt))
         return 0
     if "tewa" in verdict:
         log("HINT", "天邑 TEWA / 移动 HGS 平台：先在浏览器用贴纸账号登录，")
@@ -192,8 +205,9 @@ def cmd_probe(a):
         log("HINT", "  python3 -m ontkit fiberhome-cu -H %s -u user -P '贴纸密码'" % a.host)
         return 0
     if "fiberhome-pro" in verdict:
+        port_opt = " -p %d" % fh_pro_port if fh_pro_port not in (None, 80) else ""
         log("HINT", "这是烽火 Pro 平台（/fh_api + /fh_tool/api，如 HG5585F-C）：")
-        log("HINT", "  python3 -m ontkit fiberhome-pro -H %s -m <MAC>" % a.host)
+        log("HINT", "  python3 -m ontkit fiberhome-pro -H %s -m <MAC>%s" % (a.host, port_opt))
         return 0
     if "luci" in verdict:
         # 80 是电信门户壳时，8080 可能是华为 e8-c（issue #64）
@@ -405,13 +419,42 @@ def cmd_fiberhome_pro(a):
     if parts:
         log("DATA", "GetTelnetInfo  " + "  ".join(parts))
     if not res.get("ok"):
-        log("WARN", "未取到超管口令：%s" % (res.get("reason") or "unknown"))
-        return 4 if res.get("reason") == "no_admin_password" else 3
+        detail = ("（%s）" % res["detail"]) if res.get("detail") else ""
+        log("WARN", "未取到超管口令：%s%s" % (res.get("reason") or "unknown", detail))
+        reason = res.get("reason") or ""
+        if reason == "no_admin_password":
+            return 4
+        if reason in ("timeout", "network_error"):
+            return 2
+        return 3
     log("DATA", "超管账号：%s  密码：%s" % (
         res.get("adminname") or "?", res.get("adminpwd")))
     if a.enable_telnet:
-        log("INFO", "已调用 TelnetEnable(telnet=1)" + (
-            "，读完已恢复关闭" if not a.no_restore else "（--no-restore，保持开启）"))
+        log("DATA", "23 端口：运行前=%s → 运行后=%s" % (
+            res.get("telnet_state_before") or "?",
+            res.get("telnet_state_after") or "?"))
+        if res.get("telnet_note"):
+            log("INFO", res["telnet_note"])
+        if res.get("telnet_enable") is not None:
+            log("DATA", "TelnetEnable(1) → result=%r" % res["telnet_enable"].get("result"))
+        if res.get("telnet_enable_error"):
+            log("WARN", "TelnetEnable(1) 失败：%s（%s）" % (
+                res["telnet_enable_error"], res.get("telnet_enable_detail") or ""))
+        if res.get("telnet_enable_observed_open") is False:
+            log("WARN", "TelnetEnable(1) 已返回成功，但 23 未观察到开放（可能被过滤）")
+        if res.get("telnet_disable") is not None:
+            log("DATA", "TelnetEnable(0) → result=%r" % res["telnet_disable"].get("result"))
+        if res.get("telnet_disable_error"):
+            log("WARN", "TelnetEnable(0) 失败：%s（%s）" % (
+                res["telnet_disable_error"], res.get("telnet_disable_detail") or ""))
+        if res.get("telnet_enable") is not None:
+            if res.get("telnet_state_after") == "open":
+                if a.no_restore:
+                    log("INFO", "Telnet 保持开启（--no-restore）")
+                else:
+                    log("WARN", "TelnetEnable(0) 后 23 仍开放，请手动确认")
+            elif not a.no_restore and res.get("telnet_state_before") == "closed":
+                log("INFO", "已恢复初始状态（23 关闭）")
     return 0
 
 
@@ -634,9 +677,9 @@ def main(argv=None):
     pr.add_argument("-p", "--port", type=int, default=80)
     pr.add_argument("-m", "--mac", default=None, help="设备 MAC（背面标签），省略则交互输入")
     pr.add_argument("--enable-telnet", action="store_true",
-                    help="调用 TelnetEnable 开 Telnet（写设备状态，默认只读）")
+                    help="23 未开时调用 TelnetEnable(1)；原本已开则不动（写设备状态，默认只读）")
     pr.add_argument("--no-restore", action="store_true",
-                    help="配合 --enable-telnet：读完后保持 Telnet 开启")
+                    help="配合 --enable-telnet：读完不关回（默认只把本次开启的 23 关回）")
     pr.add_argument("--timeout", type=float, default=8.0)
     pr.set_defaults(func=cmd_fiberhome_pro)
 

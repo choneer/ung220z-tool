@@ -603,14 +603,21 @@ FAMILY_LABELS = {
     "fiberhome": "烽火（FiberHome）",
     "huawei": "华为（ssmp / CtcApp）",
     "hsan": "九联（HSAN webcmcc）",
+    "tewa": "天邑 TEWA / 移动 HGS",
+    "fiberhome_cu": "烽火联通 CU 平台（/cgi-bin/ajax）",
+    "fiberhome_pro": "烽火 Pro 平台（/fh_api + /fh_tool/api）",
+    "scty": "天邑 SCTY 电信博通（ty_httpd）",
 }
 
 
 def detect_family(ip, timeout=8):
-    """探测设备固件家族，返回 (family, 说明)。"""
+    """探测设备固件家族，返回 (family, 说明, 命中端口)。
+
+    端口是命中的管理口（供按端口分发的引擎用，不适用时为 None）。
+    """
     ports = [p for p in (80, 8080) if probe_port(ip, p, timeout)]
     if not ports:
-        return "unknown", "80/8080 均不可达"
+        return "unknown", "80/8080 均不可达", None
 
     texts = []
     for port in ports:
@@ -623,17 +630,17 @@ def detect_family(ip, timeout=8):
     if "getpage.gch" in joined or "frm_logintoken" in joined:
         if "sha256" in joined or "userrandomnum" in joined:
             return "zte", ("中兴 .gch 框架，但 Web 登录已改为 SHA256（issue #71）；"
-                           "旧 base64 登录与 telnet.gch 可能已失效")
-        return "zte", "中兴 .gch 框架"
+                           "旧 base64 登录与 telnet.gch 可能已失效"), None
+        return "zte", "中兴 .gch 框架", None
     if "fiberhome" in joined or "telnetenable.cgi" in joined:
-        return "fiberhome", "烽火 FiberHome"
+        return "fiberhome", "烽火 FiberHome", None
     if "boaform" in joined or "webcmcc" in joined:
         # 仅凭页面字样会误判（如星网锐捷 SG350HXV3，issue #66）；
         # 真正的 HSAN 会在 web_gen_dh_key.cgi 返回 auc_private
         try:
             import ung953h1
             if ung953h1.probe(ip, timeout):
-                return "hsan", "九联 HSAN webcmcc"
+                return "hsan", "九联 HSAN webcmcc", None
             log("DEBUG", "页面含 boaform/webcmcc 字样，但 web_gen_dh_key.cgi 无 auc_private，不是 HSAN")
         except Exception as e:
             log("DEBUG", "HSAN 探测异常：%s" % e)
@@ -642,7 +649,7 @@ def detect_family(ip, timeout=8):
         try:
             from ontkit import tewa as _tewa
             if _tewa.probe_status(ip, 80, timeout):
-                return "tewa", "天邑 TEWA / 移动 HGS（/getObjs）"
+                return "tewa", "天邑 TEWA / 移动 HGS（/getObjs）", 80
         except Exception:
             pass
     # 烽火联通 CU 平台：/cgi-bin/ajax 后端（issue #46），页面无 fiberhome 字样
@@ -651,19 +658,34 @@ def detect_family(ip, timeout=8):
             from ontkit import fiberhome_cu as _fhcu
             _hit, _model, _sid = _fhcu.probe_ajax(ip, 80, timeout)
             if _hit:
-                return "fiberhome_cu", "烽火联通 CU 平台（/cgi-bin/ajax）%s" % (_model or "")
+                return "fiberhome_cu", "烽火联通 CU 平台（/cgi-bin/ajax）%s" % (_model or ""), 80
         except Exception:
             pass
     # 烽火 Pro 平台（/fh_api + /fh_tool/api）：get_refresh_sessionid 免认证返回 sessionid
+    _fhpro_limited = False
     try:
         from ontkit import fiberhome_pro as _fhpro
         for _p in ports:
-            if _fhpro.probe_session(ip, _p, timeout):
-                return "fiberhome_pro", "烽火 Pro 平台（/fh_api + /fh_tool/api）"
+            _pst = _fhpro.probe_session_status(ip, _p, timeout)
+            if _pst == "hit":
+                return "fiberhome_pro", "烽火 Pro 平台（/fh_api + /fh_tool/api）", _p
+            if _pst == "rate_limited":
+                _fhpro_limited = True
     except Exception:
         pass
+    # 天邑 SCTY 电信博通（TEWA-768G / 708E）：ty_httpd 首页特征
+    def _scty_probe():
+        try:
+            from ontkit import scty as _scty
+            for _p in ports:
+                if _scty.probe_http(ip, _p, timeout):
+                    return _p
+        except Exception:
+            pass
+        return None
+
     if "ssmp" in joined or "cu.html" in joined:
-        return "huawei", "华为 ssmp / CtcApp"
+        return "huawei", "华为 ssmp / CtcApp", None
     if "cgi-bin/luci" in joined and 8080 in ports:
         # 80 是电信门户壳时，8080 可能是华为 e8-c（issue #64）；用 hex token 判定
         try:
@@ -671,11 +693,19 @@ def detect_family(ip, timeout=8):
                                    timeout=timeout)
             _tok = re.sub(r"\s+", "", (_body or "").lstrip("\ufeff"))
             if _st == 200 and re.fullmatch(r"[0-9A-Fa-f]{8,256}", _tok or ""):
-                return "huawei", "华为 e8-c 原生界面在 8080（80 是电信门户）"
+                return "huawei", "华为 e8-c 原生界面在 8080（80 是电信门户）", 8080
         except Exception:
             pass
-        return "zte", "天翼网关 LuCI，原生界面在 8080"
-    return "unknown", "未匹配已知框架"
+        _sp = _scty_probe()
+        if _sp:
+            return "scty", "天邑 SCTY 电信博通（ty_httpd %d）" % _sp, _sp
+        return "zte", "天翼网关 LuCI，原生界面在 8080", 8080
+    _sp = _scty_probe()
+    if _sp:
+        return "scty", "天邑 SCTY 电信博通（ty_httpd %d）" % _sp, _sp
+    if _fhpro_limited:
+        return "unknown", "烽火 Pro 探测被限流（HTTP 204/429），稍后重试", None
+    return "unknown", "未匹配已知框架", None
 
 
 def run_fiberhome(ip, a):
@@ -738,7 +768,7 @@ def run_fiberhome_cu(ip, a):
     return 0
 
 
-def run_fiberhome_pro(ip, a):
+def run_fiberhome_pro(ip, a, port=80):
     """烽火 Pro 平台（/fh_api + /fh_tool/api）：MAC 派生密钥读超管口令（默认只读）。"""
     try:
         from ontkit import fiberhome_pro
@@ -753,17 +783,43 @@ def run_fiberhome_pro(ip, a):
     if not mac:
         log("WARN", "未提供 MAC，退出")
         return 1
-    log("INFO", "使用烽火 Pro 引擎（/fh_tool/api，只读）")
+    log("INFO", "使用烽火 Pro 引擎（/fh_tool/api，端口 %d，只读）" % port)
     try:
-        res = fiberhome_pro.extract(ip, mac, 80, a.timeout)
+        res = fiberhome_pro.extract(ip, mac, port, a.timeout)
     except Exception as e:
         log("WARN", "烽火 Pro 流程异常：%s" % e)
         return 1
     if not res.get("ok"):
-        log("WARN", "烽火 Pro 未取到超管口令：%s" % (res.get("reason") or "unknown"))
-        return 4
+        log("WARN", "烽火 Pro 未取到超管口令：%s%s" % (
+            res.get("reason") or "unknown",
+            ("（%s）" % res["detail"]) if res.get("detail") else ""))
+        if res.get("reason") == "no_admin_password":
+            return 4
+        return 3
     log("DATA", "超管账号 %s / %s" % (res.get("adminname"), res.get("adminpwd")))
     return 0
+
+
+def run_scty(ip, a, port=8080):
+    """天邑 SCTY 电信博通（TEWA-768G / 708E）：entelnet → su → psi → 超管口令。"""
+    try:
+        from ontkit import scty
+    except ImportError:
+        log("WARN", "缺少 ontkit 目录，无法处理天邑 SCTY 设备")
+        return 8
+    log("INFO", "使用天邑 SCTY 引擎（ty_httpd %d）" % port)
+    try:
+        res = scty.extract(ip, http_port=port, telnet_port=a.telnet_port,
+                           timeout=a.timeout)
+    except Exception as e:
+        log("WARN", "SCTY 流程异常：%s" % e)
+        return 1
+    if res.get("ok"):
+        log("DATA", "超管账号 %s / %s" % (
+            res.get("super_user") or "telecomadmin", res.get("super_password")))
+        return 0
+    log("WARN", "SCTY 未取到超管口令：%s" % (res.get("reason") or "unknown"))
+    return 3
 
 
 def _huawei_native_port(ip, timeout=8):
@@ -938,7 +994,7 @@ def main():
         log("INFO", "日志文件 %s" % os.path.abspath(logfile))
 
         # ── 先识别家族，再决定走哪个引擎 ──
-        fam, detail = detect_family(ip, a.timeout)
+        fam, detail, hit_port = detect_family(ip, a.timeout)
         log("DATA", "设备家族 → %s（%s）" % (fam, detail))
 
         if fam == "unknown":
@@ -952,7 +1008,9 @@ def main():
         if fam == "fiberhome_cu":
             return run_fiberhome_cu(ip, a)
         if fam == "fiberhome_pro":
-            return run_fiberhome_pro(ip, a)
+            return run_fiberhome_pro(ip, a, hit_port or 80)
+        if fam == "scty":
+            return run_scty(ip, a, hit_port or 8080)
         if fam == "tewa":
             return run_tewa(ip, a)
         if fam == "huawei":

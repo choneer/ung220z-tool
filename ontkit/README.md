@@ -174,11 +174,12 @@ HG6145D1（移动定制，RP0301）实测差异：
 python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 ```
 
-- probe：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` → `{"sessionid": "..."}`（免认证）
+- probe：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` → `{"sessionid": "..."}`（免认证；204/429 限流会退避重试并单独报 `rate_limited`，不当成“不是 Pro”）
 - `POST /fh_tool/api`（未认证）：body = `Base64(AES-128-CBC-PKCS7({"index":"1","func":"..."}))`
 - 密钥派生：`d = sha256(MAC 12 位大写).hexdigest()`；`key = d[2i+2]`、`iv = d[3i+3]`（i=0..15，ASCII）
 - `GetDevInfo` 设备信息；`GetAdminAccount` → `adminname` / `adminpwd`；`GetTelnetInfo` → `info4`（su 口令）
-- `TelnetEnable`（`telnet=1/0`）可开关 23（默认只读，`--enable-telnet` 才调用，默认读完恢复）
+- `TelnetEnable`（`telnet=1/0`）可开关 23：`--enable-telnet` 只在 23 未开时调用（原本已开不动）；默认读完只把本次开启的关回 0，并重探 23 确认最终状态
+- RPC 错误不吞：`http_403` / `decrypt_failed` / `rpc_result_nonzero` / `timeout` / `network_error` 等与 `no_admin_password` 分开报
 - 实测 HG5585F-C（上海联通 V03.00.M0000）：80 端口可用，8080 未监听；`/cgi-bin/ajax` 与 `web_get_brmad` 均 403，MAC 由 `-m` 提供
 
 ## 其他机型的公开案例
@@ -205,3 +206,8 @@ python3 -m ontkit scty -H 192.168.1.1 --json
 # 强制走某一种导出方式 / 保留 Telnet：
 python3 -m ontkit scty -H 192.168.1.1 --export nc --pc-ip 192.168.1.2 --keep-telnet
 ```
+
+SCTY 收尾关闭 Telnet 时会重探 Telnet 端口确认真的关掉（不只看 `/distelnet.cgi` 的 HTTP 码）；
+若端口仍开放会打印明确警告。su 候选只收录公开参考实现 5 张表的前 3 张（CT1–CT3），
+命中第 4/5 张表的机型会在 su 阶段失败。`probe_http()` 不再限定 8080，自定义 `--http-port` 也能被探测；
+主脚本 `ung220z.py` 也已接入 `scty` 分发（`detect_family` 可识别）。
