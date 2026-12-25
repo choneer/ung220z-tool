@@ -13,6 +13,7 @@
 | 烽火 HG6145D1 | 烽火（移动定制） | FiberHome | 80 | `telnetenable.cgi?key=<br0 MAC>` | ✅ 真机验证 |
 | 烽火 HG6201T | 烽火 | FiberHome | 8080 | USB 配置备份 → FTP 下载 | 真机验证 |
 | 烽火 HG6142A-C | 烽火（联通） | FiberHome CU | 80 | `/cgi-bin/ajax` + sha256 登录，只读 | 按 issue #46 实现，未复现 |
+| 烽火 HG5585F-C | 烽火（上海联通） | FiberHome Pro | 80 | `/fh_tool/api`（MAC 派生 AES）+ `GetAdminAccount` | ✅ 真机验证 |
 | 华为 HN8141N | 华为（e8-c） | Huawei | 8080 | `/asp/GetRandCount.asp` + Cookie 头登录 | 按 issue #64 实现，未复现 |
 | 天邑 TEWA-7100A | 天邑（移动） | TEWA HGS | 80 | `/getObjs` / `/setObjs` + `lastgood.xml`（需浏览器 token） | 按 issue #51 实现，未复现 |
 | 天邑 TEWA-768G / 708E | 天邑（电信 SCTY / Broadcom） | SCTY | 8080 | `entelnet.cgi` + MAC 派生 `su` + `/data/psi`（LZW） | 按恩山实测帖与 C# 工具源码实现，**待真机验证** |
@@ -166,6 +167,19 @@ HG6145D1（移动定制，RP0301）实测差异：
 | telnetenable 的 key | 标签 MAC | **br0 MAC = 标签 MAC +1**（`show all` 里 `onu_mac` 与 `br0_mac` 差 1） |
 | Web 登录 | — | `POST /cgi-bin/ajax`（`ajaxmethod=do_login`，密码 base64，带 `sessionid`），**只吃 HTTP/1.0** |
 | 权限账户 | — | Web 超管 `telecomadmin`；普通用户 `user`（口令印在设备标签） |
+
+## 烽火 Pro 平台（HG5585F-C，真机验证）
+
+```bash
+python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
+```
+
+- probe：`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` → `{"sessionid": "..."}`（免认证）
+- `POST /fh_tool/api`（未认证）：body = `Base64(AES-128-CBC-PKCS7({"index":"1","func":"..."}))`
+- 密钥派生：`d = sha256(MAC 12 位大写).hexdigest()`；`key = d[2i+2]`、`iv = d[3i+3]`（i=0..15，ASCII）
+- `GetDevInfo` 设备信息；`GetAdminAccount` → `adminname` / `adminpwd`；`GetTelnetInfo` → `info4`（su 口令）
+- `TelnetEnable`（`telnet=1/0`）可开关 23（默认只读，`--enable-telnet` 才调用，默认读完恢复）
+- 实测 HG5585F-C（上海联通 V03.00.M0000）：80 端口可用，8080 未监听；`/cgi-bin/ajax` 与 `web_get_brmad` 均 403，MAC 由 `-m` 提供
 
 ## 其他机型的公开案例
 

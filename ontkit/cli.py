@@ -110,6 +110,16 @@ def cmd_probe(a):
             except Exception:
                 pass
 
+        # 烽火 Pro 平台（/fh_api + /fh_tool/api）：get_refresh_sessionid 免认证返回 sessionid
+        if port in (80, 8080):
+            try:
+                from . import fiberhome_pro
+                if fiberhome_pro.probe_session(a.host, port):
+                    verdict.append("fiberhome-pro")
+                    log("DATA", "  特征：烽火 Pro 平台（/fh_api/tmp/FHNCAPIS，免认证 get_refresh_sessionid）")
+            except Exception:
+                pass
+
         try:
             wf, wst = h.post("/webFac", "SendSq.gch", raw=False)
             wf = (wf or "").strip()
@@ -128,6 +138,8 @@ def cmd_probe(a):
     # 烽火的页面特征比「8080 上有 JSON 服务」这类弱信号可靠，优先判烽火
     if "fiberhome-cu" in verdict:
         family = "fiberhome_cu"      # 注意：不能用子串匹配，否则会被算成 fiberhome
+    elif "fiberhome-pro" in verdict:
+        family = "fiberhome_pro"
     elif any("fiberhome" in v for v in verdict):
         family = "fiberhome"
     elif any("zte" in v for v in verdict):
@@ -178,6 +190,10 @@ def cmd_probe(a):
     if "fiberhome-cu" in verdict:
         log("HINT", "这是烽火联通 CU 平台（/cgi-bin/ajax 后端），与 telnetenable.cgi 那套不同：")
         log("HINT", "  python3 -m ontkit fiberhome-cu -H %s -u user -P '贴纸密码'" % a.host)
+        return 0
+    if "fiberhome-pro" in verdict:
+        log("HINT", "这是烽火 Pro 平台（/fh_api + /fh_tool/api，如 HG5585F-C）：")
+        log("HINT", "  python3 -m ontkit fiberhome-pro -H %s -m <MAC>" % a.host)
         return 0
     if "luci" in verdict:
         # 80 是电信门户壳时，8080 可能是华为 e8-c（issue #64）
@@ -360,6 +376,43 @@ def cmd_scty(a):
         else:
             log("WARN", "未取到超管口令：%s" % res.get("reason"))
     return _scty_exit_code(res)
+
+# ─────────────────────────── fiberhome-pro ───────────────────────────
+def cmd_fiberhome_pro(a):
+    """烽火 Pro 平台（/fh_api + /fh_tool/api）：MAC 派生密钥读超管口令。"""
+    from . import fiberhome_pro
+
+    mac = a.mac
+    if not mac:
+        mac = input("光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
+    try:
+        res = fiberhome_pro.extract(
+            a.host, mac, port=a.port, timeout=a.timeout,
+            enable_telnet=a.enable_telnet, restore=not a.no_restore)
+    except Exception as e:
+        log("WARN", "%s: %s" % (e.__class__.__name__, e))
+        return 1
+    dev = res.get("device") or {}
+    if dev:
+        log("DATA", "设备 %s  %s  HW %s  SN %s  %s/%s" % (
+            dev.get("model") or dev.get("devicetype") or "?",
+            dev.get("softwareversion") or "?", dev.get("hardwareversion") or "?",
+            dev.get("serialnum") or "?", dev.get("operator_name") or "?",
+            dev.get("area_code") or "?"))
+    tel = res.get("telnet") or {}
+    parts = ["%s=%s" % (k, tel.get(k)) for k in
+             ("info1", "info2", "info3", "info4") if tel.get(k)]
+    if parts:
+        log("DATA", "GetTelnetInfo  " + "  ".join(parts))
+    if not res.get("ok"):
+        log("WARN", "未取到超管口令：%s" % (res.get("reason") or "unknown"))
+        return 4 if res.get("reason") == "no_admin_password" else 3
+    log("DATA", "超管账号：%s  密码：%s" % (
+        res.get("adminname") or "?", res.get("adminpwd")))
+    if a.enable_telnet:
+        log("INFO", "已调用 TelnetEnable(telnet=1)" + (
+            "，读完已恢复关闭" if not a.no_restore else "（--no-restore，保持开启）"))
+    return 0
 
 
 # ─────────────────────────── tewa ───────────────────────────
@@ -574,6 +627,18 @@ def main(argv=None):
     cu.add_argument("-u", "--user", default="user", help="Web 普通账号")
     cu.add_argument("-P", "--password", default="", help="Web 密码")
     cu.set_defaults(func=cmd_fiberhome_cu)
+
+    pr = sub.add_parser("fiberhome-pro",
+                        help="烽火 Pro 平台（/fh_api + /fh_tool/api）：MAC 派生密钥读超管口令")
+    pr.add_argument("-H", "--host", required=True)
+    pr.add_argument("-p", "--port", type=int, default=80)
+    pr.add_argument("-m", "--mac", default=None, help="设备 MAC（背面标签），省略则交互输入")
+    pr.add_argument("--enable-telnet", action="store_true",
+                    help="调用 TelnetEnable 开 Telnet（写设备状态，默认只读）")
+    pr.add_argument("--no-restore", action="store_true",
+                    help="配合 --enable-telnet：读完后保持 Telnet 开启")
+    pr.add_argument("--timeout", type=float, default=8.0)
+    pr.set_defaults(func=cmd_fiberhome_pro)
 
     tw = sub.add_parser("tewa",
                         help="天邑 TEWA / 移动 HGS：getObjs 取 Telnet 凭据、开启 Telnet 并读取超管口令")
