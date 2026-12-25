@@ -173,7 +173,23 @@ python3 -m ontkit zte -H 192.168.1.1 -p 8080 --mode factory --enable-telnet
 # 华为系（HS8145X6 / B866-L1 / WO-37 等）
 # 普通账号走 /，超管走 /cu.html；--audit 只读枚举登录后的菜单，不改设置
 python3 -m ontkit huawei -H 192.168.1.1 -u user -P '贴纸密码' --audit
+
+# 天邑 SCTY 电信博通（TEWA-768G / 708E 等，8080 ty_httpd + /data/psi）
+# 先用 probe 确认；流程会开 Telnet、su 提权、导出 psi、解 LZW，并回 8080 验证
+python3 -m ontkit scty -H 192.168.1.1 --json
 ```
+
+天邑 768G 的 `scty` 引擎要点：`GET /entelnet.cgi` 免登录开 Telnet →
+`telnetadmin` 单次登录 → 读 `/sys/class/net/br0/address` 得 MAC → 按 MAC
+派生 3 个 `su` 候选（失败间隔 `--su-wait`，默认 60 秒；3 次错锁 60 秒，与
+Telnet 登录共用计数）→ 读 `/data/psi` → 反向 `nc`（或 `curl` 上传）导出并
+校验大小/MD5 → LZW 解码 → 取 `X_CT-COM_TeleComAccount/Password` → 回 8080
+用 `telecomadmin` 登录并打开 `MU_User_Management.html` 验证（>1000 字节且含
+`telecomadmin`）。**80 端口 LuCI 写死只认 `useradmin`，不要在 80 上验证超管**。
+参数：`--http-port 8080`、`--export auto|nc|curl`、`--pc-ip`、`--listen-port 9001`、
+`--su-wait 60`、`--keep-telnet`（默认收尾 `/distelnet.cgi` 关闭）、`--no-verify`、
+`--json`（stdout 仅 JSON）。退出码：`0` 成功 / `2` 8080 不可达 / `3` Telnet 阶段失败 /
+`4` su 或口令验证失败 / `5` psi 导出或解码失败。结果含明文凭据，注意 `0600` 保存。
 
 按型号直接跑：
 
@@ -181,6 +197,7 @@ python3 -m ontkit huawei -H 192.168.1.1 -u user -P '贴纸密码' --audit
 python3 models/g7615.py    -H 192.168.1.1 --mode factory
 python3 models/ung853h.py  -H 192.168.1.1 -u user -P '贴纸密码' --extract
 python3 models/hg6201t.py  -H 192.168.1.1 -u useradmin -P '普通用户密码'
+python3 models/tewa768g.py -H 192.168.1.1
 ```
 
 各型号的验证状态见 [ontkit/README.md](ontkit/README.md)：webFac 协议按公开实现移植并已自测，
@@ -323,6 +340,17 @@ F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272
 
 ## 修复记录
 
+### 本地二开：天邑 SCTY 电信博通（TEWA-768G / 708E，待真机验证）
+
+| 机型 / 问题 | 实现 |
+|---|---|
+| 天邑 TEWA-768G（电信 SCTY / Broadcom，ty_httpd 8080 + `/data/psi`） | 新增 `ontkit/scty.py` + `ontkit scty` + `models/tewa768g.py`：`GET /entelnet.cgi` 开 Telnet → 单次 `telnetadmin/telnetadmin` 登录 → 读 `/sys/class/net/br0/address`（回退 `eth0`）→ MAC 派生 3 个 `su` 候选（CT1→CT2→CT3，失败间隔 `--su-wait` 默认 60s，不做多口令轮试）→ `/data/psi` 反向上传（PC 监听 9001 + 设备 `nc <pc> 9001 < /data/psi`；或设备 `curl --data-binary`，自动回退）→ `wc -c` + `md5sum` 校验 → LZW（offset 60、MSB-first、9→16bit、early change）→ XML 实体还原 → `X_CT-COM_TeleComAccount/Password` → 8080 登录验证（GET 768G / POST 708E 自动适配，超管独占页 `MU_User_Management.html` >1000B 且含 `telecomadmin`）。默认收尾 `/distelnet.cgi` 关闭 Telnet。`probe` 识别 `scty`；`--json` 输出机器可读结果（日志走 stderr）；新增 `tests/test_scty.py`（SU 向量、LZW 往返、XML 实体、GET/POST 登录判定） |
+
+平台依据：恩山 TEWA-768G 实测帖（tid=8500508）及作者附带 C# 工具 v1/v3 源码
+（`tewa_superpw_csharp`：v1 走 bind mount + FTP 拉 psi；v3 改直读 + 反向 nc，并修正
+708E 的 8080 登录为 POST、成功判据为 `logout`/`welcome`）。**本实现尚未真机复现**；
+`probe` 的 scty 页面特征（8080 根页含 `login.cgi`/`ty_httpd` 等）也需实机确认。
+
 ### v1.5（2026-12 天邑 TEWA / 移动 HGS）
 
 | 机型 / 问题 | 实现 |
@@ -432,6 +460,7 @@ F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272
 | HG6142A-C | ⚠️ 部分（只读） | 烽火联通 `/cgi-bin/ajax` 后端：`sha256` 登录后可读超管账号名与 WAN 表；未找到超管口令接口 | [issue #46](https://github.com/Hut-hzf/ung220z-tool/issues/46) |
 | UNG300Z | 📄 社区实测 | 九联/四川移动：与 UNG220Z 同流程，`telnet.gch` → Web 读 `DevAuthInfo` | [issue #62](https://github.com/Hut-hzf/ung220z-tool/issues/62) |
 | TEWA-7100A | ⚠️ 需浏览器 token | 天邑/移动 HGS：`/getObjs` 读 Telnet 凭据 → 开 Telnet → `grep lastgood.xml` 取 `aucTeleAccount*`；**登录接口未公开** | [issue #51](https://github.com/Hut-hzf/ung220z-tool/issues/51) |
+| TEWA-768G | ⚠️ 待真机验证 | 天邑/电信 SCTY 博通：`entelnet.cgi` → Telnet `telnetadmin` → MAC 派生 `su` → `/data/psi`（反向 nc/curl 导出 + MD5）→ LZW → 取 `X_CT-COM_TeleComAccount/Password` → 8080 超管页验证；`ontkit scty` / `models/tewa768g.py` | 恩山实测帖 + 附带 C# 工具 v1/v3 源码（本分支实现） |
 | H5-9 | 📄 社区实测 | 吉比特/中兴，广东移动 V32.AA1.04：主流程直接跑通；8080 无 webFac，别用工厂模式 | [issue #48](https://github.com/Hut-hzf/ung220z-tool/issues/48) |
 | UNG953h1-S | 📄 公开案例 | Telnet 默认 `useradmin/useradmin`；配置解密用 `lastgood.xml` | [cnblogs](https://www.cnblogs.com/Prego/p/22631311) |
 | HG6042A1 | 📄 公开案例 | **烽火**：`/cgi-bin/telnetenable.cgi?telnetenable=1&key=<MAC>`，登录 `admin/Fh@<MAC后6位>`，`load_cli factory` → `show admin_pwd` | [阿凡博客](https://blog.iafan.com/post-6.html) |

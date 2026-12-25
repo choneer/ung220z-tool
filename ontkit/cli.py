@@ -2,10 +2,12 @@
 """命令行入口：probe / zte / huawei。"""
 import argparse
 import getpass
+import json
 import os
 import re
 import socket
 import sys
+import time
 
 from .core import Http, Telnet, log
 
@@ -53,6 +55,11 @@ def cmd_probe(a):
         if "ssmp" in low or "cu.html" in low or "getrandcount" in low:
             verdict.append("huawei(ssmp)")
             log("DATA", "  特征：华为 ssmp / 联通 CU 登录页")
+        # 天邑 SCTY 电信博通（TEWA-768G/708E）：8080 ty_httpd + login.cgi
+        if port == 8080 and (any(k in low for k in ("login.cgi", "md_device_user", "ty_httpd", "scty"))
+                             or ("中国电信智能网关" in body and "luci" not in low)):
+            verdict.append("scty")
+            log("DATA", "  特征：天邑 SCTY 电信博通（ty_httpd 8080 / login.cgi）")
         if "unionman" in low:
             verdict.append("unionman")
         if "fiberhome" in low or "fhdata" in low:
@@ -129,6 +136,8 @@ def cmd_probe(a):
         family = "huawei"
     elif any("hsan" in v for v in verdict):
         family = "hsan"
+    elif any(v == "scty" for v in verdict):
+        family = "scty"
     elif any(v == "tewa" for v in verdict):
         family = "tewa"
     log("INFO", "判定家族：%s" % family)
@@ -152,6 +161,11 @@ def cmd_probe(a):
         _e8c_cache["v"] = hit
         return hit
 
+    if "scty" in verdict:
+        log("HINT", "天邑 SCTY 电信博通（TEWA-768G / 708E 等，8080 ty_httpd）：")
+        log("HINT", "  确认直连 192.168.1.x、关掉代理 TUN，再执行：")
+        log("HINT", "  python3 -m ontkit scty -H %s" % a.host)
+        return 0
     if "tewa" in verdict:
         log("HINT", "天邑 TEWA / 移动 HGS 平台：先在浏览器用贴纸账号登录，")
         log("HINT", "  F12 → Application/存储 → Cookies → 复制 token，然后：")
@@ -287,6 +301,65 @@ def cmd_fiberhome_cu(a):
     if not res.get("ok"):
         return 4 if res.get("reason") == "login_failed" else 3
     return 0
+
+
+# ─────────────────────────── scty (天邑 电信博通) ───────────────────────────
+def _scty_exit_code(res):
+    if res.get("ok"):
+        return 0
+    reason = res.get("reason", "")
+    if reason in ("http_unreachable", "unreachable"):
+        return 2
+    if reason in ("entelnet_failed", "telnet_login_failed",
+                  "telnet_relogin_failed", "telnet_unreachable"):
+        return 3
+    if reason in ("su_failed", "su_candidates_empty", "super_verify_failed",
+                  "no_telecom_password"):
+        return 4
+    if reason in ("psi_missing", "export_failed", "decode_failed",
+                  "pc_ip_unknown", "mac_not_found"):
+        return 5
+    return 1
+
+
+def cmd_scty(a):
+    """天邑 SCTY 电信博通（TEWA-768G / 708E）：entelnet → su → psi → 超管口令。"""
+    from . import scty
+
+    def errlog(tag, msg):
+        print("[%s] %-6s %s" % (time.strftime("%H:%M:%S"), tag, msg),
+              file=sys.stderr, flush=True)
+
+    res = scty.extract(
+        a.host, http_port=a.http_port, telnet_port=a.telnet_port,
+        export_method=a.export, pc_ip=a.pc_ip, listen_port=a.listen_port,
+        su_wait=a.su_wait, keep_telnet=a.keep_telnet,
+        verify=not a.no_verify, timeout=a.timeout,
+        log=errlog if a.json else None)
+
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        if res.get("ok"):
+            log("DATA", "超管账号 %s / %s" % (res.get("super_user"), res.get("super_password")))
+            if res.get("verified"):
+                log("DATA", "验证通过（%s 登录 + MU_User_Management.html 含 telecomadmin）"
+                    % str(res.get("verify_method") or "").upper())
+            elif res.get("verified") is None:
+                log("WARN", "已跳过 8080 验证（--no-verify）")
+            if res.get("telnet_user") or res.get("telnet_password"):
+                log("DATA", "Telnet 账号 %s / %s" % (res.get("telnet_user"), res.get("telnet_password")))
+            if res.get("local_login"):
+                log("DATA", "本地登录口令 %s" % res.get("local_login"))
+            for p in res.get("pppoe") or []:
+                log("DATA", "PPPoE %s / %s (%s)" % (p.get("user"), p.get("password"), p.get("connection_type")))
+            for i, k in enumerate(res.get("wifi") or []):
+                log("DATA", "WiFi 口令[%d] %s" % (i + 1, k))
+            if res.get("acs_url"):
+                log("DATA", "TR-069 ACS %s" % res.get("acs_url"))
+        else:
+            log("WARN", "未取到超管口令：%s" % res.get("reason"))
+    return _scty_exit_code(res)
 
 
 # ─────────────────────────── tewa ───────────────────────────
@@ -515,6 +588,27 @@ def main(argv=None):
     tw.add_argument("--telnet-port", type=int, default=23)
     tw.add_argument("--timeout", type=float, default=8.0)
     tw.set_defaults(func=cmd_tewa)
+
+    sc = sub.add_parser("scty",
+                        help="天邑 SCTY 电信博通（TEWA-768G/708E）：开 Telnet → su → psi → 超管口令")
+    sc.add_argument("-H", "--host", required=True)
+    sc.add_argument("--http-port", type=int, default=8080, help="ty_httpd 端口（默认 8080）")
+    sc.add_argument("--telnet-port", type=int, default=23)
+    sc.add_argument("--export", choices=["auto", "nc", "curl"], default="auto",
+                    help="psi 导出方式（默认 auto：先反向 nc，再 curl 上传）")
+    sc.add_argument("--pc-ip", default="", help="本机在光猫网段的 IP（默认自动探测）")
+    sc.add_argument("--listen-port", type=int, default=9001,
+                    help="反向 nc / curl 上传的本机监听端口")
+    sc.add_argument("--su-wait", type=float, default=60.0,
+                    help="su 候选失败后的等待秒数（3 次错锁 60 秒，且与 Telnet 登录共用计数）")
+    sc.add_argument("--keep-telnet", action="store_true",
+                    help="完成后不关闭 Telnet（默认调用 /distelnet.cgi 关闭）")
+    sc.add_argument("--no-verify", action="store_true",
+                    help="跳过 8080 超管页验证（默认验证）")
+    sc.add_argument("--timeout", type=float, default=8.0)
+    sc.add_argument("--json", action="store_true",
+                    help="stdout 只输出 JSON 结果，过程日志写 stderr")
+    sc.set_defaults(func=cmd_scty)
 
     h = sub.add_parser("huawei", help="华为系：登录 / 开 Telnet / shell")
     h.add_argument("-H", "--host", required=True)

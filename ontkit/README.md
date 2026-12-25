@@ -15,6 +15,7 @@
 | 烽火 HG6142A-C | 烽火（联通） | FiberHome CU | 80 | `/cgi-bin/ajax` + sha256 登录，只读 | 按 issue #46 实现，未复现 |
 | 华为 HN8141N | 华为（e8-c） | Huawei | 8080 | `/asp/GetRandCount.asp` + Cookie 头登录 | 按 issue #64 实现，未复现 |
 | 天邑 TEWA-7100A | 天邑（移动） | TEWA HGS | 80 | `/getObjs` / `/setObjs` + `lastgood.xml`（需浏览器 token） | 按 issue #51 实现，未复现 |
+| 天邑 TEWA-768G / 708E | 天邑（电信 SCTY / Broadcom） | SCTY | 8080 | `entelnet.cgi` + MAC 派生 `su` + `/data/psi`（LZW） | 按恩山实测帖与 C# 工具源码实现，**待真机验证** |
 | 中兴 F7615UV3b / F673AV9a / F650 / G7611V2 / GS3202 | 中兴 | ZTE | 8080 | `webFac` 工厂模式 | 未验证 |
 | 九联 UNG953H-S | 九联 | HSAN webcmcc | 80 | `web_gen_dh_key.cgi` 会话密钥 | 有公开脚本（PR #8） |
 | 华为 HS8145X6 | 华为 | 华为 ssmp | 80 | Web 登录 → 开 Telnet | 实验性 |
@@ -184,4 +185,9 @@ python3 -m ontkit huawei -H 192.168.1.1 -p 8080 -u useradmin -P '贴纸密码'
 ```bash
 # 天邑 TEWA / 移动 HGS：先浏览器登录取 token，再读超管口令
 python3 -m ontkit tewa -H 192.168.1.1 --token <浏览器 Cookie 里的 token> --enable-telnet
+
+# 天邑 SCTY 电信博通（TEWA-768G / 708E）：开 Telnet → su → psi → LZW → 超管口令
+python3 -m ontkit scty -H 192.168.1.1 --json
+# 强制走某一种导出方式 / 保留 Telnet：
+python3 -m ontkit scty -H 192.168.1.1 --export nc --pc-ip 192.168.1.2 --keep-telnet
 ```
