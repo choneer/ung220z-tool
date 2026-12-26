@@ -650,8 +650,8 @@ def detect_family(ip, timeout=8):
             from ontkit import tewa as _tewa
             if _tewa.probe_status(ip, 80, timeout):
                 return "tewa", "天邑 TEWA / 移动 HGS（/getObjs）", 80
-        except Exception:
-            pass
+        except Exception as e:
+            log("DEBUG", "TEWA 探测异常：%s" % e)
     # 烽火联通 CU 平台：/cgi-bin/ajax 后端（issue #46），页面无 fiberhome 字样
     if 80 in ports:
         try:
@@ -659,8 +659,8 @@ def detect_family(ip, timeout=8):
             _hit, _model, _sid = _fhcu.probe_ajax(ip, 80, timeout)
             if _hit:
                 return "fiberhome_cu", "烽火联通 CU 平台（/cgi-bin/ajax）%s" % (_model or ""), 80
-        except Exception:
-            pass
+        except Exception as e:
+            log("DEBUG", "烽火 CU 探测异常：%s" % e)
     # 烽火 Pro 平台（/fh_api + /fh_tool/api）：get_refresh_sessionid 免认证返回 sessionid
     _fhpro_limited = False
     try:
@@ -671,8 +671,12 @@ def detect_family(ip, timeout=8):
                 return "fiberhome_pro", "烽火 Pro 平台（/fh_api + /fh_tool/api）", _p
             if _pst == "rate_limited":
                 _fhpro_limited = True
-    except Exception:
-        pass
+    except ImportError as e:
+        # 以前这里是 except Exception: pass，缺包时烽火 Pro 设备会被静默判成
+        # 「未匹配到已知框架」，看着像设备不支持，其实是自己缺依赖
+        log("WARN", "烽火 Pro 探测跳过：缺少依赖（%s）" % e)
+    except Exception as e:
+        log("DEBUG", "烽火 Pro 探测异常：%s" % e)
     # 天邑 SCTY 电信博通（TEWA-768G / 708E）：ty_httpd 首页特征
     def _scty_probe():
         try:
@@ -680,8 +684,8 @@ def detect_family(ip, timeout=8):
             for _p in ports:
                 if _scty.probe_http(ip, _p, timeout):
                     return _p
-        except Exception:
-            pass
+        except Exception as e:
+            log("DEBUG", "SCTY 探测异常：%s" % e)
         return None
 
     if "ssmp" in joined or "cu.html" in joined:
@@ -776,10 +780,18 @@ def run_fiberhome_pro(ip, a, port=80):
         log("WARN", "缺少 ontkit 目录，无法处理烽火 Pro 设备")
         return 8
     try:
-        mac = input("② 光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
-    except (EOFError, KeyboardInterrupt):
-        log("WARN", "未读取到 MAC，退出")
-        return 1
+        mac = fiberhome_pro.discover_mac(ip)
+    except Exception as e:
+        log("DEBUG", "邻居表读取异常：%s" % e)
+        mac = ""
+    if mac:
+        log("INFO", "从本机邻居表读出 MAC %s" % mac)
+    else:
+        try:
+            mac = input("② 光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            log("WARN", "未读取到 MAC，退出")
+            return 1
     if not mac:
         log("WARN", "未提供 MAC，退出")
         return 1

@@ -339,5 +339,137 @@ class DetectFamilyTests(unittest.TestCase):
         self.assertIn("限流", detail)
 
 
+class NeighbourMacTests(unittest.TestCase):
+    """从本机邻居表读设备 MAC 的解析。"""
+
+    def test_parse_ip_neigh(self):
+        text = ("192.168.1.1 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE\n"
+                "192.168.1.20 dev eth0 lladdr 00:11:22:33:44:55 STALE\n")
+        self.assertEqual(
+            fiberhome_pro.parse_neighbour_mac(text, "192.168.1.1"),
+            "AA:BB:CC:DD:EE:FF")
+
+    def test_parse_bsd_arp(self):
+        text = "? (192.168.1.1) at aa:bb:cc:dd:ee:ff on en0 ifscope [ethernet]\n"
+        self.assertEqual(
+            fiberhome_pro.parse_neighbour_mac(text, "192.168.1.1"),
+            "AA:BB:CC:DD:EE:FF")
+
+    def test_parse_windows_arp_with_dashes(self):
+        text = ("Interface: 192.168.31.245 --- 0x9\n"
+                "  Internet Address      Physical Address      Type\n"
+                "  192.168.1.1           aa-bb-cc-dd-ee-ff     dynamic\n")
+        self.assertEqual(
+            fiberhome_pro.parse_neighbour_mac(text, "192.168.1.1"),
+            "AA:BB:CC:DD:EE:FF")
+
+    def test_windows_arp_full_table(self):
+        text = ("Interface: 192.168.31.245 --- 0x9\n"
+                "  Internet Address      Physical Address      Type\n"
+                "  192.168.31.1          00-e0-b4-1b-ef-84     dynamic\n"
+                "  192.168.1.1           aa-bb-cc-dd-ee-ff     dynamic\n")
+        self.assertEqual(
+            fiberhome_pro.parse_neighbour_mac(text, "192.168.1.1"),
+            "AA:BB:CC:DD:EE:FF")
+
+    def test_no_match_for_other_host(self):
+        text = "192.168.31.1 dev eth0 lladdr 00:e0:b4:1b:ef:84 REACHABLE\n"
+        self.assertEqual(fiberhome_pro.parse_neighbour_mac(text, "192.168.1.1"), "")
+
+    def test_does_not_match_longer_ip(self):
+        """192.168.1.1 不能误配到 192.168.1.10 上。"""
+        text = ("192.168.1.10 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE\n"
+                "192.168.1.1 dev eth0 lladdr 11:22:33:44:55:66 REACHABLE\n")
+        self.assertEqual(
+            fiberhome_pro.parse_neighbour_mac(text, "192.168.1.1"),
+            "11:22:33:44:55:66")
+
+    def test_discover_mac_uses_neighbour_table(self):
+        proc = mock.Mock()
+        proc.stdout = b"192.168.1.1 dev eth0 lladdr aa:bb:cc:dd:ee:ff REACHABLE\n"
+        with mock.patch.object(fiberhome_pro.subprocess, "run",
+                               return_value=proc) as run:
+            mac = fiberhome_pro.discover_mac("192.168.1.1")
+        self.assertEqual(mac, "AA:BB:CC:DD:EE:FF")
+        self.assertTrue(run.called)
+
+    def test_discover_mac_returns_empty_when_absent(self):
+        proc = mock.Mock()
+        proc.stdout = b"192.168.31.1 dev eth0 lladdr 00:e0:b4:1b:ef:84 REACHABLE\n"
+        with mock.patch.object(fiberhome_pro.subprocess, "run",
+                               return_value=proc):
+            self.assertEqual(fiberhome_pro.discover_mac("192.168.1.1"), "")
+
+    def test_discover_mac_survives_missing_command(self):
+        with mock.patch.object(fiberhome_pro.subprocess, "run",
+                               side_effect=OSError("no such command")):
+            self.assertEqual(fiberhome_pro.discover_mac("192.168.1.1"), "")
+
+
+class MacCandidateTests(unittest.TestCase):
+    def test_candidates_include_plus_and_minus_one(self):
+        self.assertEqual(fiberhome_pro.mac_candidates("AABBCCDDEEFF"),
+                         ["AABBCCDDEEFF", "AABBCCDDEF00", "AABBCCDDEEFE"])
+
+    def test_candidates_of_invalid_mac(self):
+        self.assertEqual(fiberhome_pro.mac_candidates("nope"), ["nope"])
+
+    def test_candidates_do_not_underflow(self):
+        self.assertEqual(fiberhome_pro.mac_candidates("000000000000"),
+                         ["000000000000", "000000000001"])
+
+
+class StrictKeyFakeHttp:
+    """只有用指定 MAC 派生的密钥加密才认，否则回 403（模拟设备解不开）。"""
+
+    def __init__(self, replies, good_mac):
+        self.replies = replies
+        self.good_mac = good_mac.upper()
+        self.keys = [fiberhome_pro.derive(self.good_mac)]
+
+    def post(self, path, body, raw=False, ctype=None):
+        for key, iv in self.keys:
+            try:
+                req = json.loads(fiberhome_pro.decrypt_body(body, key, iv))
+            except Exception:
+                continue
+            reply = self.replies.get(req.get("func"), {})
+            return fiberhome_pro.encrypt_payload(reply, key, iv), 200
+        return "", 403
+
+
+class ExtractMacFallbackTests(unittest.TestCase):
+    """标签 MAC 与 br0 差 1 时应自动换 MAC 重试。"""
+
+    def test_falls_back_to_plus_one_mac(self):
+        # 设备实际用的是 AABBCCDDEF00（= 标签 MAC +1）
+        fake = StrictKeyFakeHttp(REPLIES, "AABBCCDDEF00")
+        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
+        fh.http = fake
+        with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
+            res = fiberhome_pro.extract("192.0.2.1", MAC12)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mac_used"], "AABBCCDDEF00")
+        self.assertEqual(res["adminpwd"], "pw123")
+
+    def test_reports_failure_when_no_candidate_works(self):
+        fake = StrictKeyFakeHttp(REPLIES, "001122334455")
+        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
+        fh.http = fake
+        with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
+            res = fiberhome_pro.extract("192.0.2.1", MAC12)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["reason"], "http_403")
+
+    def test_wrong_mac_reason_is_preserved(self):
+        """非密钥类失败（如 500）不触发换 MAC 重试。"""
+        fh = fiberhome_pro.FiberHomePro("192.0.2.1")
+        fh.http = RpcFakeHttp({"GetDevInfo": ("status", 500)})
+        with mock.patch.object(fiberhome_pro, "FiberHomePro", lambda *a, **k: fh):
+            res = fiberhome_pro.extract("192.0.2.1", MAC12)
+        self.assertEqual(res["reason"], "http_500")
+        self.assertEqual(len(fh.http.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

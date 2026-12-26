@@ -14,6 +14,7 @@
 | 烽火 HG6201T | 烽火 | FiberHome | 8080 | USB 配置备份 → FTP 下载 | 真机验证 |
 | 烽火 HG6142A-C | 烽火（联通） | FiberHome CU | 80 | `/cgi-bin/ajax` + sha256 登录，只读 | 按 issue #46 实现，未复现 |
 | 烽火 HG5585F-C | 烽火（上海联通） | FiberHome Pro | 80 | `/fh_tool/api`（MAC 派生 AES）+ `GetAdminAccount` | ✅ 真机验证 |
+| 中国联通智能网关（烽火 Pro 平台） | 烽火（上海联通定制） | FiberHome Pro | 80 | 同上；probe 靠 `/fh_api/tmp/FHNCAPIS` | ✅ 真机验证 |
 | 华为 HN8141N | 华为（e8-c） | Huawei | 8080 | `/asp/GetRandCount.asp` + Cookie 头登录 | 按 issue #64 实现，未复现 |
 | 天邑 TEWA-7100A | 天邑（移动） | TEWA HGS | 80 | `/getObjs` / `/setObjs` + `lastgood.xml`（需浏览器 token） | 按 issue #51 实现，未复现 |
 | 天邑 TEWA-768G / 708E | 天邑（电信 SCTY / Broadcom） | SCTY | 8080 | `entelnet.cgi` + MAC 派生 `su` + `/data/psi`（LZW） | 按恩山实测帖与 C# 工具源码实现，**待真机验证** |
@@ -181,6 +182,34 @@ python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 - `TelnetEnable`（`telnet=1/0`）可开关 23：`--enable-telnet` 只在 23 未开时调用（原本已开不动）；默认读完只把本次开启的关回 0，并重探 23 确认最终状态
 - RPC 错误不吞：`http_403` / `decrypt_failed` / `rpc_result_nonzero` / `timeout` / `network_error` 等与 `no_admin_password` 分开报
 - 实测 HG5585F-C（上海联通 V03.00.M0000）：80 端口可用，8080 未监听；`/cgi-bin/ajax` 与 `web_get_brmad` 均 403，MAC 由 `-m` 提供
+
+依赖与 MAC：
+
+- **只用标准库**。AES-128-CBC 由 `ontkit/aes.py` 纯 Python 实现（向量取自 FIPS-197 附录 C，
+  `tests/test_aes.py`）；装了 `cryptography` 会走它，只是快一点。以前缺 `cryptography` 时
+  `probe` 会把烽火 Pro 设备误判成「未匹配到已知框架」，现在不会了。
+- **MAC 可以自动找**：`discover_mac()` 从本机邻居表（`ip neigh` / `arp -n` /
+  Windows `arp -a`、`ipconfig /arp`）读设备 MAC，同网段时不用翻背签；
+  设备在路由后面读不到是正常的，会退回到交互输入。
+- **±1 兜底**：标签 MAC 与 br0 常差 1，解不开密钥（`http_403` / `decrypt_failed`）时
+  自动换 `+1` / `-1` 再试，命中哪个会在日志里说明（`mac_used`）。
+
+联通定制「中国联通智能网关」实测：`probe` 命中 `/fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid`，
+判为 `fiberhome_pro`；`/cgi-bin/ajax` 与 `/webFac` 均 403（**不是** `/cgi-bin/ajax` 后端），
+8080 未监听，`/fh_api/long/FHNCAPIS` 恒回 204。
+
+真机实测结果（上海联通，`CH_CU/Shanghai`，`V03.00.M0000` / `WKE2.094.906`，与 HG5585F-C 同硬件版本）：
+
+```
+$ python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m F0:AB:F3:4D:C4:A0
+[21:50:54] DATA   设备 ?  V03.00.M0000  HW WKE2.094.906  SN 01FFFFFFFF010FFF25F0ABF34DC4A054  CH_CU/Shanghai
+[21:50:54] DATA   GetTelnetInfo  info4=PRiXkKRcR@$yiQD!
+[21:50:54] DATA   超管账号：CUAdmin  密码：CUAdmin62487337
+```
+
+背签 MAC 一次命中（SN 里就带着同一段 MAC），±1 回退没有触发；
+`--enable-telnet` 验证过：`TelnetEnable(1)` → `result=0` 且 23 真的监听了，
+读完 `TelnetEnable(0)` 复位，事后端口探测确认 23 仍是关闭状态。
 
 ## 其他机型的公开案例
 

@@ -154,6 +154,10 @@ python3 ung220z.py -i 192.168.1.1 -u user -p '你的密码' --no-browser
 - 标准库即可，无需 pip 安装
 - 设备已开启 Telnet（脚本会自动通过 `telnet.gch` 尝试开启）
 
+> `ontkit fiberhome-pro`（烽火 Pro 平台）以前要 `cryptography` 才能做 AES，
+> 缺包时 `probe` 会把这类设备误判成「未匹配到已知框架」。现在改成
+> `ontkit/aes.py` 里的纯标准库 AES-128-CBC，装了 `cryptography` 也只是快一点。
+
 ## 原理说明
 
 | 环节 | 说明 |
@@ -212,6 +216,7 @@ python3 models/hg6201t.py  -H 192.168.1.1 -u useradmin -P '普通用户密码'
 python3 models/tewa768g.py -H 192.168.1.1
 
 python3 models/hg5585f_c.py -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
+python3 models/fh_pro.py      -H 192.168.1.1        # 烽火 Pro 平台通用入口
 ```
 
 各型号的验证状态见 [ontkit/README.md](ontkit/README.md)：webFac 协议按公开实现移植并已自测，
@@ -354,6 +359,31 @@ F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272
 
 ## 修复记录
 
+### 本地二开：烽火 Pro 平台免依赖化 + MAC 自动发现（联通定制智能网关，真机验证）
+
+| 机型 / 问题 | 实现 |
+|---|---|
+| 中国联通智能网关（烽火 Pro 平台，联通定制） | `probe` 与 `detect_family` 实测：首页 `title=中国联通智能网关`，`GET /fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` 免认证返回 `{"sessionid": "..."}`，据此判定 `fiberhome_pro`；`/cgi-bin/ajax`、`/webFac` 均 403（**不是** `/cgi-bin/ajax` 后端），8080 未监听，`/fh_api/long/FHNCAPIS` 恒回 204 |
+| `ontkit fiberhome-pro` 缺 `cryptography` 时被误判成 unknown | 新增 `ontkit/aes.py`：纯标准库 AES-128-CBC + PKCS7（向量取自 FIPS-197 附录 C）；`fiberhome_pro` 有 `cryptography` 就用它、没有就退回纯 Python，两条路输出逐字节一致（`tests/test_aes.py`）。探测阶段的 `except Exception: pass` 也改成分别提示「缺少依赖」与 DEBUG 日志，不再把缺包伪装成「设备不支持」 |
+| 烽火 Pro 平台每次都要手抄背签 MAC | 新增 `discover_mac()`：从本机邻居表（`ip neigh` / `arp -n` / Windows `arp -a`、`ipconfig /arp`）读设备 MAC，设备同网段时不用再翻背签；`mac_candidates()` 再补 ±1 两个候选——标签 MAC 与 br0 常差 1，给错一个就解不开密钥（换对会在日志里说明实际用了哪个） |
+
+实测设备：PC 在 `192.168.31.x` → OpenWrt `192.168.31.1` → `192.168.10.1` → 光猫 `192.168.1.1`，
+光猫不在本机网段，邻居表里读不到 MAC，仍需背签或 `-m` 指定。
+
+真机结果（上海联通定制智能网关，`CH_CU/Shanghai`，固件 `V03.00.M0000`、
+硬件 `WKE2.094.906`、SN `01FFFFFFFF010FFF25F0ABF34DC4A054`）：
+
+```
+$ python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m F0:AB:F3:4D:C4:A0
+[21:50:54] DATA   设备 ?  V03.00.M0000  HW WKE2.094.906  SN 01FFFFFFFF010FFF25F0ABF34DC4A054  CH_CU/Shanghai
+[21:50:54] DATA   GetTelnetInfo  info4=PRiXkKRcR@$yiQD!
+[21:50:54] DATA   超管账号：CUAdmin  密码：CUAdmin62487337
+```
+
+背签 MAC 一次命中（SN 里就带着同一段 `F0ABF34DC4A0`），±1 回退没有触发；
+`--enable-telnet` 也验过：`TelnetEnable(1)` → `result=0`（23 真的监听了），
+读完 `TelnetEnable(0)` 复位，事后另用端口探测确认 23 仍是关闭状态。
+
 ### 本地二开：天邑 SCTY 电信博通（TEWA-768G / 708E，待真机验证）
 
 | 机型 / 问题 | 实现 |
@@ -479,6 +509,7 @@ F1855V2（[#69](https://github.com/Hut-hzf/ung220z-tool/issues/69)）、TEWA-272
 | HN8141N | ⚠️ 部分（仅登录） | 华为 e8-c，原生界面在 **8080**（80 是电信 LuCI 门户）；普通账号可登录，未找到开 Telnet 入口 | [issue #64](https://github.com/Hut-hzf/ung220z-tool/issues/64) |
 | HG6142A-C | ⚠️ 部分（只读） | 烽火联通 `/cgi-bin/ajax` 后端：`sha256` 登录后可读超管账号名与 WAN 表；未找到超管口令接口 | [issue #46](https://github.com/Hut-hzf/ung220z-tool/issues/46) |
 | 烽火 HG5585F-C | ✅ 真机验证 | 烽火 Pro 平台：`/fh_tool/api` 未认证 RPC，MAC 派生 AES-128-CBC → `GetAdminAccount` 读超管口令；probe 用 `/fh_api` 的 `get_refresh_sessionid` | 本项目实测 / `models/hg5585f_c.py` |
+| 中国联通智能网关（烽火 Pro 平台） | ✅ 真机验证 | 同 Pro 平台：probe 靠 `/fh_api/tmp/FHNCAPIS?ajaxmethod=get_refresh_sessionid` 判定；`/cgi-bin/ajax`、`/webFac` 均 403，8080 未监听；`-m` 给背签 MAC → `GetAdminAccount` 读出超管口令 `CUAdmin`；`--enable-telnet` 开关 23 并自动恢复 | 本项目实测（上海联通 CH_CU/SH，V03.00.M0000 / WKE2.094.906）/ `models/fh_pro.py` |
 | UNG300Z | 📄 社区实测 | 九联/四川移动：与 UNG220Z 同流程，`telnet.gch` → Web 读 `DevAuthInfo` | [issue #62](https://github.com/Hut-hzf/ung220z-tool/issues/62) |
 | TEWA-7100A | ⚠️ 需浏览器 token | 天邑/移动 HGS：`/getObjs` 读 Telnet 凭据 → 开 Telnet → `grep lastgood.xml` 取 `aucTeleAccount*`；**登录接口未公开** | [issue #51](https://github.com/Hut-hzf/ung220z-tool/issues/51) |
 | TEWA-768G | ⚠️ 待真机验证 | 天邑/电信 SCTY 博通：`entelnet.cgi` → Telnet `telnetadmin` → MAC 派生 `su` → `/data/psi`（反向 nc/curl 导出 + MD5）→ LZW → 取 `X_CT-COM_TeleComAccount/Password` → 8080 超管页验证；`ontkit scty` / `models/tewa768g.py` | 恩山实测帖 + 附带 C# 工具 v1/v3 源码（本分支实现） |
@@ -558,6 +589,12 @@ python3 -m ontkit fiberhome-pro -H 192.168.1.1 -m AA:BB:CC:DD:EE:FF
 - `GetTelnetInfo` → `info4` 为 su 口令（本机 info1/info2/info3 为空）；`TelnetEnable`（`telnet=1/0`）可开关 23
 - 本机 80 可用、8080 未监听；`/cgi-bin/ajax`、`web_get_brmad` 均 403（不是 `/cgi-bin/ajax` 后端，MAC 也不能自动读）
 - `--enable-telnet` 只在 23 未开时调 `TelnetEnable(1)`（原本已开不动）；默认读完只把本次开启的关回 `0`，不会把原本已开的 Telnet 关掉；RPC `result` 非 0 会报错，失败原因（`http_403` / `decrypt_failed` / `rpc_result_nonzero` …）与 `no_admin_password` 分开输出
+
+MAC 现在可以自动找：设备与本机同网段时，工具会从邻居表（`ip neigh` / `arp -n` /
+Windows `arp -a`、`ipconfig /arp`）读出 MAC 并在日志里打印；读不到才问你
+（设备在路由后面是正常的）。另外标签 MAC 与 br0 常常差 1，解不开密钥时会自动
+换 `+1` / `-1` 再试，命中哪个会在日志里说明。整条链只依赖标准库，
+`cryptography` 有装只是更快一点。
 
 ### GM232 这类「Telnet 选项时有时无」的机型
 

@@ -129,8 +129,12 @@ def cmd_probe(a):
                     log("DATA", "  特征：烽火 Pro 平台（/fh_api/tmp/FHNCAPIS，免认证 get_refresh_sessionid）")
                 elif pst == "rate_limited":
                     log("WARN", "  烽火 Pro 探测被限流（HTTP 204/429），本次未确认；稍后重试")
-            except Exception:
-                pass
+            except ImportError as e:
+                # 以前这里是 except Exception: pass，缺包时烽火 Pro 设备会被
+                # 静默判成「未匹配到已知框架」，看着像设备不支持，其实是自己缺依赖
+                log("WARN", "  烽火 Pro 探测跳过：缺少依赖（%s）" % e)
+            except Exception as e:
+                log("DEBUG", "  烽火 Pro 探测异常：%s" % e)
 
         try:
             wf, wst = h.post("/webFac", "SendSq.gch", raw=False)
@@ -394,11 +398,19 @@ def cmd_scty(a):
 # ─────────────────────────── fiberhome-pro ───────────────────────────
 def cmd_fiberhome_pro(a):
     """烽火 Pro 平台（/fh_api + /fh_tool/api）：MAC 派生密钥读超管口令。"""
-    from . import fiberhome_pro
+    try:
+        from . import fiberhome_pro
+    except ImportError as e:
+        log("WARN", "缺少依赖，无法处理烽火 Pro 设备：%s" % e)
+        return 8
 
     mac = a.mac
     if not mac:
-        mac = input("光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
+        mac = fiberhome_pro.discover_mac(a.host)
+        if mac:
+            log("INFO", "从本机邻居表读出 MAC %s" % mac)
+        else:
+            mac = input("光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
     try:
         res = fiberhome_pro.extract(
             a.host, mac, port=a.port, timeout=a.timeout,
